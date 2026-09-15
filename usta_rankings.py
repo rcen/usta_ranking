@@ -282,6 +282,50 @@ def resolve_target_list(user_arg: Optional[str], tournament_name: str = "") -> s
     return DEFAULT_TARGET_LIST
 
 
+def get_event_target_list(event: Dict[str, Any]) -> str:
+    """Derives the official National Standings target list from an event dictionary."""
+    div = (event or {}).get("division") or {}
+    gender_raw = (div.get("gender") or "BOYS").upper()
+    gender = "Girls'" if "GIRL" in gender_raw else "Boys'"
+    age_obj = div.get("ageCategory") or {}
+    max_age = age_obj.get("maximumAge")
+    if not max_age:
+        disp = div.get("displayString") or ""
+        m = re.search(r'\b(10|12|14|16|18)\b', disp)
+        max_age = m.group(1) if m else "12"
+    return f"{gender} {max_age} National Standings List (combined)"
+
+
+def match_division_events(events: List[Dict[str, Any]], div_arg: str) -> List[Dict[str, Any]]:
+    """Filters events matching a division/event argument (e.g. '12', '14', 'b14', 'g12', 'girls 14')."""
+    arg = div_arg.strip().lower()
+    m_age = re.search(r'(?:^|[^\d])(10|12|14|16|18)(?:[^\d]|$)', arg)
+    target_age = int(m_age.group(1)) if m_age else None
+
+    is_girls = bool(re.search(r'\bgirls?\b|(?:^|[^a-z])g(?:10|12|14|16|18|\b)', arg))
+    is_boys = bool(re.search(r'\bboys?\b|(?:^|[^a-z])b(?:10|12|14|16|18|\b)', arg))
+
+    matched = []
+    for ev in events:
+        div = ev.get("division") or {}
+        ev_gender = (div.get("gender") or "").upper()
+        ev_age = (div.get("ageCategory") or {}).get("maximumAge")
+        disp = (div.get("displayString") or "").lower()
+
+        if target_age and ev_age != target_age:
+            if str(target_age) not in disp:
+                continue
+
+        if is_girls and "GIRL" not in ev_gender and "girl" not in disp:
+            continue
+        if is_boys and "BOY" not in ev_gender and "boy" not in disp:
+            continue
+
+        matched.append(ev)
+
+    return matched
+
+
 def extract_tournament_id(url_or_id: str) -> str:
     """
     Extracts a tournament UUID from a full URL, validates an existing UUID,
@@ -332,6 +376,12 @@ def fetch_tournament_details(tournament_id: str, timeout: int = 15) -> Dict[str,
           division {
             gender
             eventType
+            displayString
+            ageCategory {
+              maximumAge
+              minimumAge
+              type
+            }
           }
           level {
             name
@@ -357,7 +407,7 @@ def fetch_tournament_details(tournament_id: str, timeout: int = 15) -> Dict[str,
 
 
 def fetch_tournament_players(tournament_id: str, timeout: int = 15) -> List[Dict[str, Any]]:
-    """Fetches all registered players for a tournament with pagination."""
+    """Fetches all registered players for a tournament with pagination and event associations."""
     tournament_id = extract_tournament_id(tournament_id)
     query = """
     query GetPlayers($id: UUID!, $queryParameters: QueryParametersPaged!) {
@@ -377,6 +427,17 @@ def fetch_tournament_players(tournament_id: str, timeout: int = 15) -> List[Dict
           playerCustomIds {
             key
             value
+          }
+          events {
+            id
+            division {
+              displayString
+              gender
+              eventType
+              ageCategory {
+                maximumAge
+              }
+            }
           }
         }
       }
@@ -407,11 +468,18 @@ def fetch_tournament_players(tournament_id: str, timeout: int = 15) -> List[Dict
                 if isinstance(entry, dict) and entry.get("key")
             }
             usta_id = custom_ids.get("ustaId")
+            p_events = item.get("events") or []
+            event_ids = [e.get("id") for e in p_events if e.get("id")]
+            event_names = [e.get("division", {}).get("displayString") for e in p_events if e.get("division", {}).get("displayString")]
             all_players.append({
                 "name": item.get("playerName") or f"{item.get('firstName', '')} {item.get('lastName', '')}".strip(),
                 "city": item.get("city", ""),
                 "state": item.get("state", ""),
+                "gender": item.get("gender", ""),
                 "usta_id": usta_id,
+                "event_ids": event_ids,
+                "event_names": event_names,
+                "events": p_events,
             })
 
         offset += limit
@@ -486,16 +554,27 @@ def fetch_tournament_roster_with_rankings(
 
 def process_player_rankings(
     players: List[Dict[str, Any]],
-    target_list_name: str,
+    target_list_name: Optional[str] = None,
     tracked_players: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Filters player data specifically for the target standings list and sorts by rank."""
     processed = []
-    target_lower = target_list_name.strip().lower()
+    global_target = target_list_name.strip().lower() if target_list_name else None
 
     for p in players:
         p_copy = dict(p)
         rankings = p.get("rankings") or []
+
+        if global_target:
+            p_target = target_list_name
+            target_lower = global_target
+        else:
+            p_events = p.get("events") or []
+            p_target = get_event_target_list(p_events[0]) if p_events else DEFAULT_TARGET_LIST
+            target_lower = p_target.strip().lower()
+
+        p_copy["target_list"] = p_target
+
         matched = None
         for r in rankings:
             label = (r.get("displayLabel") or "").strip().lower()
@@ -553,10 +632,10 @@ def process_player_rankings(
 def generate_html(
     tournament: Dict[str, Any],
     players: List[Dict[str, Any]],
-    target_list: str,
+    target_list: Optional[str] = None,
     tracked_players: Optional[Set[str]] = None,
 ) -> str:
-    """Creates a standalone, interactive HTML dashboard."""
+    """Creates a standalone, interactive HTML dashboard with multi-division support."""
     processed = process_player_rankings(players, target_list, tracked_players=tracked_players)
     total_players = len(processed)
     ranked = [p for p in processed if p["has_target_rank"]]
@@ -567,7 +646,28 @@ def generate_html(
     t_id = tournament.get("id", "")
     t_code = tournament.get("identificationCode") or ""
 
-    client_json = json.dumps({"tournament": tournament, "targetList": target_list, "players": processed}, indent=2)
+    events_raw = tournament.get("events") or []
+    event_list = []
+    for ev in events_raw:
+        eid = ev.get("id")
+        edisp = (ev.get("division") or {}).get("displayString") or f"Event {eid[:8]}"
+        ev_target = get_event_target_list(ev)
+        p_count = sum(1 for p in processed if eid in p.get("event_ids", []))
+        event_list.append({
+            "id": eid,
+            "name": edisp,
+            "targetList": ev_target,
+            "playerCount": p_count,
+        })
+
+    client_json = json.dumps({
+        "tournament": tournament,
+        "targetList": target_list,
+        "events": event_list,
+        "players": processed
+    }, indent=2)
+
+    has_multi_events = len(event_list) > 1
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -588,6 +688,7 @@ def generate_html(
         .badge-section {{ background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }}
         .badge-unranked {{ background: #f1f5f9; color: #64748b; }}
         .badge-utr {{ background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; font-weight: 700; }}
+        .badge-event {{ background: #ede9fe; color: #6d28d9; border: 1px solid #ddd6fe; font-size: 0.75rem; font-weight: 600; }}
         .tracked-star {{ display: inline-block; margin-right: 5px; font-size: 1.05rem; vertical-align: middle; }}
         tr.row-tracked {{ background-color: rgba(254, 243, 199, 0.28) !important; }}
         tr.row-tracked td {{ border-top: 2.5px solid #d97706 !important; border-bottom: 2.5px solid #d97706 !important; }}
@@ -595,6 +696,13 @@ def generate_html(
         tr.row-tracked td:last-child {{ border-right: 2.5px solid #d97706 !important; }}
         tr.row-tracked:hover td {{ background-color: rgba(254, 243, 199, 0.5) !important; }}
         .banner {{ margin-top: 14px; background: rgba(255,255,255,0.08); border-left: 4px solid #38bdf8; padding: 10px 14px; border-radius: 6px; font-size: 0.95rem; }}
+        .tabs-container {{ margin-bottom: 18px; overflow-x: auto; }}
+        .tabs {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+        .tab-btn {{ padding: 8px 16px; border-radius: 8px; border: 1.5px solid var(--border); background: var(--card); color: var(--text); font-weight: 600; font-size: 0.9rem; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: all 0.15s ease; }}
+        .tab-btn:hover {{ background: #f1f5f9; border-color: #cbd5e1; }}
+        .tab-btn.active {{ background: var(--primary); color: white; border-color: var(--primary-dark); box-shadow: 0 2px 5px rgba(2, 132, 199, 0.3); }}
+        .tab-badge {{ display: inline-block; padding: 2px 7px; font-size: 0.75rem; border-radius: 9999px; background: rgba(0,0,0,0.07); color: var(--muted); }}
+        .tab-btn.active .tab-badge {{ background: rgba(255,255,255,0.25); color: white; }}
         .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin-bottom: 20px; }}
         .stat {{ background: var(--card); padding: 18px; border-radius: 10px; border: 1px solid var(--border); }}
         .stat-lbl {{ font-size: 0.75rem; font-weight: 600; color: var(--muted); text-transform: uppercase; }}
@@ -633,25 +741,29 @@ def generate_html(
                 <span>UUID: <code>{t_id}</code></span>
             </div>
             <div class="banner">
-                <strong>Target List:</strong> <span style="color: #38bdf8;">{target_list}</span>
+                <strong>Target List:</strong> <span style="color: #38bdf8;" id="targetLabel">{target_list or "Multi-Division (Auto-detected per division)"}</span>
             </div>
         </header>
 
+        <div class="tabs-container" id="tabsContainer" style="{'' if has_multi_events else 'display:none;'}">
+            <div class="tabs" id="tabsBox"></div>
+        </div>
+
         <div class="grid">
-            <div class="stat"><div class="stat-lbl">Total Players</div><div class="stat-val">{total_players}</div></div>
-            <div class="stat"><div class="stat-lbl">Ranked Players</div><div class="stat-val" style="color: var(--primary);">{len(ranked)}</div></div>
-            <div class="stat"><div class="stat-lbl">Top National Rank</div><div class="stat-val" style="color: #16a34a;">#{best_rank}</div></div>
-            <div class="stat"><div class="stat-lbl">Unranked</div><div class="stat-val" style="color: var(--muted);">{total_players - len(ranked)}</div></div>
-            {f'<div class="stat"><div class="stat-lbl">Tracked Players</div><div class="stat-val" style="color: #d97706;">★ {tracked_count}</div></div>' if tracked_count > 0 else ''}
+            <div class="stat"><div class="stat-lbl">Total Players</div><div class="stat-val" id="statTotal">{total_players}</div></div>
+            <div class="stat"><div class="stat-lbl">Ranked Players</div><div class="stat-val" id="statRanked" style="color: var(--primary);">{len(ranked)}</div></div>
+            <div class="stat"><div class="stat-lbl">Top National Rank</div><div class="stat-val" id="statBestRank" style="color: #16a34a;">#{best_rank}</div></div>
+            <div class="stat"><div class="stat-lbl">Unranked</div><div class="stat-val" id="statUnranked" style="color: var(--muted);">{total_players - len(ranked)}</div></div>
+            <div class="stat" id="statTrackedBox" style="{'' if tracked_count > 0 else 'display:none;'}"><div class="stat-lbl">Tracked Players</div><div class="stat-val" id="statTracked" style="color: #d97706;">★ {tracked_count}</div></div>
         </div>
 
         <div class="controls">
             <input type="text" id="search" placeholder="Search name, city, or state...">
             <select id="statusFilter">
-                <option value="all">All Players ({total_players})</option>
-                <option value="ranked">Ranked Only ({len(ranked)})</option>
-                <option value="unranked">Unranked Only ({total_players - len(ranked)})</option>
-                {f'<option value="tracked">⭐ Tracked Only ({tracked_count})</option>' if tracked_count > 0 else ''}
+                <option value="all" id="optAll">All Players ({total_players})</option>
+                <option value="ranked" id="optRanked">Ranked Only ({len(ranked)})</option>
+                <option value="unranked" id="optUnranked">Unranked Only ({total_players - len(ranked)})</option>
+                {f'<option value="tracked" id="optTracked">⭐ Tracked Only ({tracked_count})</option>' if tracked_count > 0 else ''}
             </select>
             <button onclick="exportCSV()">Export CSV</button>
         </div>
@@ -668,6 +780,7 @@ def generate_html(
                         <th onclick="sortT('points', this)">Points</th>
                         <th onclick="sortT('record', this)">Record (W-L)</th>
                         <th onclick="sortT('city', this)">Location</th>
+                        <th id="thEvent" onclick="sortT('event', this)" style="{'' if has_multi_events else 'display:none;'}">Event</th>
                         <th>All Rankings</th>
                     </tr>
                 </thead>
@@ -688,44 +801,165 @@ def generate_html(
 
     <script>
         const data = {client_json};
+        let activeEventId = 'all';
         let sortCol = 'national_rank', sortAsc = true;
+
+        function getPlayerEventRank(p, targetList) {{
+            if (!targetList) return {{ hasRank: p.has_target_rank, rank: p.national_rank, secRank: p.section_rank, pts: p.points, wins: p.wins, losses: p.losses }};
+            const tLower = targetList.toLowerCase();
+            const matched = (p.rankings || []).find(r => {{
+                const lbl = (r.displayLabel || '').toLowerCase();
+                return lbl.includes(tLower) || tLower.includes(lbl);
+            }});
+            if (matched) {{
+                return {{
+                    hasRank: true,
+                    rank: matched.rank?.national,
+                    secRank: matched.rank?.section,
+                    pts: matched.points,
+                    wins: matched.record?.win || 0,
+                    losses: matched.record?.loss || 0
+                }};
+            }}
+            return {{ hasRank: false, rank: null, secRank: null, pts: null, wins: 0, losses: 0 }};
+        }}
+
+        function renderTabs() {{
+            if (!data.events || data.events.length <= 1) return;
+            const container = document.getElementById('tabsBox');
+            let html = `<button class="tab-btn ${{activeEventId === 'all' ? 'active' : ''}}" onclick="switchEvent('all')">
+                All Divisions <span class="tab-badge">${{data.players.length}}</span>
+            </button>`;
+            for (const ev of data.events) {{
+                const isActive = activeEventId === ev.id;
+                const icon = ev.name.toLowerCase().includes('girl') ? '👧' : '👦';
+                html += `<button class="tab-btn ${{isActive ? 'active' : ''}}" onclick="switchEvent('${{ev.id}}')">
+                    ${{icon}} ${{ev.name}} <span class="tab-badge">${{ev.playerCount}}</span>
+                </button>`;
+            }}
+            container.innerHTML = html;
+        }}
+
+        function switchEvent(id) {{
+            activeEventId = id;
+            renderTabs();
+            render();
+        }}
 
         function render() {{
             const search = document.getElementById('search').value.toLowerCase().trim();
             const status = document.getElementById('statusFilter').value;
-            let list = data.players.filter(p => {{
-                if (status === 'ranked' && !p.has_target_rank) return false;
-                if (status === 'unranked' && p.has_target_rank) return false;
-                if (status === 'tracked' && !p.is_tracked) return false;
-                if (!search) return true;
-                return (p.name||'').toLowerCase().includes(search) || (p.city||'').toLowerCase().includes(search) || (p.usta_id||'').includes(search);
+            const hasMultipleEvents = data.events && data.events.length > 1;
+
+            const activeEvent = activeEventId !== 'all' ? data.events.find(e => e.id === activeEventId) : null;
+            const activeTargetList = activeEvent ? activeEvent.targetList : (data.targetList || 'Multi-Division');
+
+            // Update banner
+            const bannerLbl = document.getElementById('targetLabel');
+            if (bannerLbl) {{
+                if (activeEvent) {{
+                    bannerLbl.innerText = `${{activeEvent.name}} — ${{activeTargetList}}`;
+                }} else if (hasMultipleEvents) {{
+                    bannerLbl.innerText = `All Divisions (Rankings evaluated by each player's division)`;
+                }} else {{
+                    bannerLbl.innerText = activeTargetList;
+                }}
+            }}
+
+            // Filter roster by event
+            let eventPlayers = data.players;
+            if (activeEventId !== 'all') {{
+                eventPlayers = data.players.filter(p => (p.event_ids || []).includes(activeEventId));
+            }}
+
+            // Map each player with their active rank for this event view
+            const evaluatedList = eventPlayers.map(p => {{
+                const targetToUse = activeEvent ? activeTargetList : (p.target_list || activeTargetList);
+                const rInfo = getPlayerEventRank(p, targetToUse);
+                return {{
+                    ...p,
+                    eval_has_rank: rInfo.hasRank,
+                    eval_national_rank: rInfo.rank,
+                    eval_section_rank: rInfo.secRank,
+                    eval_points: rInfo.pts,
+                    eval_wins: rInfo.wins,
+                    eval_losses: rInfo.losses,
+                }};
             }});
 
+            // Update stats cards for current view
+            const totalInEvent = evaluatedList.length;
+            const rankedInEvent = evaluatedList.filter(p => p.eval_has_rank);
+            const validRanks = rankedInEvent.map(p => p.eval_national_rank).filter(r => r !== null && r !== undefined);
+            const bestRankInEvent = validRanks.length ? Math.min(...validRanks) : 'N/A';
+            const unrankedInEvent = totalInEvent - rankedInEvent.length;
+            const trackedInEvent = evaluatedList.filter(p => p.is_tracked).length;
+
+            document.getElementById('statTotal').innerText = totalInEvent;
+            document.getElementById('statRanked').innerText = rankedInEvent.length;
+            document.getElementById('statBestRank').innerText = bestRankInEvent !== 'N/A' ? '#' + bestRankInEvent : 'N/A';
+            document.getElementById('statUnranked').innerText = unrankedInEvent;
+            const statTrackedBox = document.getElementById('statTrackedBox');
+            if (statTrackedBox) {{
+                statTrackedBox.style.display = trackedInEvent > 0 ? '' : 'none';
+                const stVal = document.getElementById('statTracked');
+                if (stVal) stVal.innerText = `★ ${{trackedInEvent}}`;
+            }}
+
+            // Update status filter option labels
+            const optAll = document.getElementById('optAll');
+            if (optAll) optAll.innerText = `All Players (${{totalInEvent}})`;
+            const optRanked = document.getElementById('optRanked');
+            if (optRanked) optRanked.innerText = `Ranked Only (${{rankedInEvent.length}})`;
+            const optUnranked = document.getElementById('optUnranked');
+            if (optUnranked) optUnranked.innerText = `Unranked Only (${{unrankedInEvent}})`;
+            const optTracked = document.getElementById('optTracked');
+            if (optTracked) optTracked.innerText = `⭐ Tracked Only (${{trackedInEvent}})`;
+
+            // Filter by search and status
+            let list = evaluatedList.filter(p => {{
+                if (status === 'ranked' && !p.eval_has_rank) return false;
+                if (status === 'unranked' && p.eval_has_rank) return false;
+                if (status === 'tracked' && !p.is_tracked) return false;
+                if (!search) return true;
+                return (p.name||'').toLowerCase().includes(search) || 
+                       (p.city||'').toLowerCase().includes(search) || 
+                       (p.usta_id||'').includes(search) ||
+                       (p.event_names||[]).some(e => e.toLowerCase().includes(search));
+            }});
+
+            // Sort
             list.sort((a, b) => {{
-                let valA = a[sortCol];
-                let valB = b[sortCol];
-                if (sortCol === 'utr') {{
+                let valA, valB;
+                if (sortCol === 'national_rank') {{
+                    valA = a.eval_national_rank ?? 999999;
+                    valB = b.eval_national_rank ?? 999999;
+                }} else if (sortCol === 'section_rank') {{
+                    valA = a.eval_section_rank ?? 999999;
+                    valB = b.eval_section_rank ?? 999999;
+                }} else if (sortCol === 'points') {{
+                    valA = a.eval_points ?? -1;
+                    valB = b.eval_points ?? -1;
+                }} else if (sortCol === 'utr') {{
                     valA = a.utr_singles ?? a.utr_doubles ?? -1;
                     valB = b.utr_singles ?? b.utr_doubles ?? -1;
-                }} else if (sortCol.includes('rank')) {{
-                    valA = valA ?? 999999;
-                    valB = valB ?? 999999;
-                }} else if (sortCol.startsWith('utr_') || sortCol === 'points') {{
-                    valA = valA ?? -1;
-                    valB = valB ?? -1;
+                }} else if (sortCol === 'event') {{
+                    valA = a.event_names?.[0] || '';
+                    valB = b.event_names?.[0] || '';
                 }} else {{
-                    valA = valA ?? '';
-                    valB = valB ?? '';
+                    valA = a[sortCol] ?? '';
+                    valB = b[sortCol] ?? '';
                 }}
                 if (typeof valA === 'string') valA = valA.toLowerCase();
                 if (typeof valB === 'string') valB = valB.toLowerCase();
                 return (valA < valB ? -1 : 1) * (sortAsc ? 1 : -1);
             }});
 
+            // Render table body
             document.getElementById('tbody').innerHTML = list.map((p, idx) => {{
-                const nRank = p.national_rank ? `#${{p.national_rank}}` : '<span class="badge badge-unranked">Unranked</span>';
-                const sRank = p.section_rank ? `#${{p.section_rank}}` : '-';
-                const pts = p.points !== null ? p.points : '-';
+                const nRank = p.eval_national_rank ? `#${{p.eval_national_rank}}` : '<span class="badge badge-unranked">Unranked</span>';
+                const sRank = p.eval_section_rank ? `#${{p.eval_section_rank}}` : '-';
+                const pts = p.eval_points !== null && p.eval_points !== undefined ? p.eval_points : '-';
 
                 let utrCell = '<span style="color:var(--muted);">-</span>';
                 if (p.utr_singles || p.utr_doubles) {{
@@ -740,7 +974,7 @@ def generate_html(
                     utrCell = `<a href="${{utrUrl}}" target="_blank" style="text-decoration:none; display:inline-flex; align-items:center; gap:4px;">${{badges.join('')}}</a>`;
                 }}
 
-                const rec = p.has_target_rank ? `${{p.wins}}W - ${{p.losses}}L` : '-';
+                const rec = p.eval_has_rank ? `${{p.eval_wins}}W - ${{p.eval_losses}}L` : '-';
                 const loc = [p.city, p.state].filter(Boolean).join(', ') || '-';
                 const link = p.profile_url ? `<a class="pname" href="${{p.profile_url}}" target="_blank" title="USTA ID: ${{p.usta_id || 'N/A'}}">${{p.name}} ↗</a>` : p.name;
                 const rCount = (p.rankings||[]).length;
@@ -748,6 +982,8 @@ def generate_html(
                 const isTracked = p.is_tracked;
                 const starIcon = isTracked ? '<span class="tracked-star" title="Tracked Player">&#11088;</span> ' : '';
                 const rowClass = isTracked ? 'class="row-tracked"' : '';
+
+                const eventTd = hasMultipleEvents ? `<td><span class="badge badge-event">${{(p.event_names && p.event_names[0]) || '-'}}</span></td>` : '';
 
                 return `<tr ${{rowClass}}>
                     <td style="color:var(--muted); font-weight:700;">${{idx + 1}}</td>
@@ -758,6 +994,7 @@ def generate_html(
                     <td>${{pts}}</td>
                     <td>${{rec}}</td>
                     <td>${{loc}}</td>
+                    ${{eventTd}}
                     <td>${{btn}}</td>
                 </tr>`;
             }}).join('');
@@ -797,16 +1034,55 @@ def generate_html(
         }}
 
         function exportCSV() {{
-            const rows = data.players.map((p, i) => [i+1, `"${{p.name}}"`, p.utr_singles||'', p.utr_doubles||'', p.national_rank||'', p.section_rank||'', p.points||'', `"${{p.city||''}}"`, p.usta_id||'', p.is_tracked ? 'YES' : 'NO']);
-            const csv = "Position,Name,UTR Singles,UTR Doubles,National Rank,Section Rank,Points,City,USTA ID,Tracked\\n" + rows.map(r => r.join(',')).join('\\n');
+            const search = document.getElementById('search').value.toLowerCase().trim();
+            const status = document.getElementById('statusFilter').value;
+            const activeEvent = activeEventId !== 'all' ? data.events.find(e => e.id === activeEventId) : null;
+            let eventPlayers = data.players;
+            if (activeEventId !== 'all') {{
+                eventPlayers = data.players.filter(p => (p.event_ids || []).includes(activeEventId));
+            }}
+            const activeTargetList = activeEvent ? activeEvent.targetList : (data.targetList || 'Multi-Division');
+            const evaluatedList = eventPlayers.map(p => {{
+                const targetToUse = activeEvent ? activeTargetList : (p.target_list || activeTargetList);
+                const rInfo = getPlayerEventRank(p, targetToUse);
+                return {{
+                    ...p,
+                    eval_has_rank: rInfo.hasRank,
+                    eval_national_rank: rInfo.rank,
+                    eval_section_rank: rInfo.secRank,
+                    eval_points: rInfo.pts,
+                }};
+            }});
+            const list = evaluatedList.filter(p => {{
+                if (status === 'ranked' && !p.eval_has_rank) return false;
+                if (status === 'unranked' && p.eval_has_rank) return false;
+                if (status === 'tracked' && !p.is_tracked) return false;
+                if (!search) return true;
+                return (p.name||'').toLowerCase().includes(search) || (p.city||'').toLowerCase().includes(search);
+            }});
+            const rows = list.map((p, i) => [
+                i+1,
+                `"${{p.name}}"`,
+                p.utr_singles||'',
+                p.utr_doubles||'',
+                p.eval_national_rank||'',
+                p.eval_section_rank||'',
+                p.eval_points||'',
+                `"${{p.city||''}}"`,
+                `"${{(p.event_names && p.event_names[0]) || ''}}"`,
+                p.usta_id||'',
+                p.is_tracked ? 'YES' : 'NO'
+            ]);
+            const csv = "Position,Name,UTR Singles,UTR Doubles,National Rank,Section Rank,Points,City,Event,USTA ID,Tracked\\n" + rows.map(r => r.join(',')).join('\\n');
             const a = document.createElement('a');
             a.href = 'data:text/csv;charset=utf-8,' + encodeURI(csv);
-            a.download = 'usta_standings.csv';
+            a.download = `${{activeEventId !== 'all' ? 'usta_standings_' + activeEventId : 'usta_standings'}}.csv`;
             a.click();
         }}
 
         document.getElementById('search').addEventListener('input', render);
         document.getElementById('statusFilter').addEventListener('change', render);
+        renderTabs();
         render();
     </script>
 </body>
@@ -827,6 +1103,12 @@ def main():
         "-l",
         default=None,
         help="Target ranking list or shortcut ('14', 'B14', 'G14', '12', '16', '18'; default: auto-detected from tournament title)",
+    )
+    parser.add_argument(
+        "--division",
+        "-d",
+        default=None,
+        help="Filter specific division/event (e.g. '12', '14', 'B14', 'G12', 'Boys 14')",
     )
     parser.add_argument(
         "--output",
@@ -881,11 +1163,39 @@ def main():
     t_details = data.get("tournament") or {}
     players = data.get("players") or []
     t_name = t_details.get("name", "Unknown Tournament")
+    events_raw = t_details.get("events") or []
 
-    target_list = resolve_target_list(args.list_name, t_name)
+    # Handle division filter if requested
+    if args.division:
+        matched_events = match_division_events(events_raw, args.division)
+        if not matched_events:
+            print(f"⚠️  No events matched division filter '{args.division}'.", file=sys.stderr)
+            if events_raw:
+                avail = ", ".join(f"'{((e.get('division') or {}).get('displayString') or e.get('id', ''))}'" for e in events_raw)
+                print(f"   Available events: {avail}", file=sys.stderr)
+            sys.exit(1)
+        matched_event_ids = {ev.get("id") for ev in matched_events}
+        players = [p for p in players if any(eid in matched_event_ids for eid in p.get("event_ids", []))]
+        t_details["events"] = matched_events
+        events_raw = matched_events
+        div_names = ", ".join(((e.get("division") or {}).get("displayString") or "") for e in matched_events)
+        print(f"🎯 Filtered to division '{args.division}' ({div_names}) -> {len(players)} players")
+
+    # Resolve target list
+    if args.list_name:
+        target_list = resolve_target_list(args.list_name, t_name)
+    elif len(events_raw) == 1:
+        target_list = get_event_target_list(events_raw[0])
+    elif len(events_raw) > 1:
+        target_list = None
+    else:
+        target_list = resolve_target_list(None, t_name)
 
     print(f"✅ Loaded '{t_name}' with {len(players)} players.")
-    print(f"🎯 Target List: '{target_list}'")
+    if target_list:
+        print(f"🎯 Target List: '{target_list}'")
+    else:
+        print(f"🎯 Target List: Multi-Division ({len(events_raw)} events - each evaluated by division)")
 
     html_content = generate_html(t_details, players, target_list, tracked_players=tracked_set)
     out_file = args.output or f"usta_rankings_{t_id}.html"
@@ -899,22 +1209,42 @@ def main():
     # Print summary
     processed = process_player_rankings(players, target_list, tracked_players=tracked_set)
     ranked = [p for p in processed if p["has_target_rank"]]
-    print(f"🏆 Top 5 Players:")
-    for idx, p in enumerate(ranked[:5], 1):
-        star = "⭐ " if p.get("is_tracked") else "   "
-        utr_str = f"UTR: {p['utr_singles_display']}" if p.get("utr_singles") else "UTR: -"
-        print(f"  {star}{idx}. {p['name']:<22} | Nat. Rank: #{p['national_rank']:<5} | {utr_str:<10} | Pts: {p['points'] or 0:<4}")
-    print(f"Total: {len(ranked)} ranked / {len(players)} players.\n")
+
+    if len(events_raw) > 1 and not args.division:
+        print(f"\n🏆 Top Players by Division:")
+        for ev in events_raw:
+            eid = ev.get("id")
+            ename = (ev.get("division") or {}).get("displayString") or f"Event {eid[:8]}"
+            ev_target = get_event_target_list(ev)
+            ev_players = [p for p in players if eid in p.get("event_ids", [])]
+            ev_proc = process_player_rankings(ev_players, ev_target, tracked_players=tracked_set)
+            ev_ranked = [p for p in ev_proc if p["has_target_rank"]]
+            print(f"\n  📁 {ename} ({len(ev_ranked)} ranked / {len(ev_players)} players) — {ev_target}:")
+            if not ev_ranked:
+                print("     (No ranked players found in this list)")
+            for idx, p in enumerate(ev_ranked[:5], 1):
+                star = "⭐ " if p.get("is_tracked") else "   "
+                utr_str = f"UTR: {p['utr_singles_display']}" if p.get("utr_singles") else "UTR: -"
+                print(f"    {star}{idx}. {p['name']:<20} | Nat. Rank: #{p['national_rank']:<5} | {utr_str:<10} | Pts: {p['points'] or 0:<4}")
+        print()
+    else:
+        print(f"\n🏆 Top 5 Players:")
+        for idx, p in enumerate(ranked[:5], 1):
+            star = "⭐ " if p.get("is_tracked") else "   "
+            utr_str = f"UTR: {p['utr_singles_display']}" if p.get("utr_singles") else "UTR: -"
+            print(f"  {star}{idx}. {p['name']:<22} | Nat. Rank: #{p['national_rank']:<5} | {utr_str:<10} | Pts: {p['points'] or 0:<4}")
+        print(f"Total: {len(ranked)} ranked / {len(players)} players.\n")
 
     # If tracked players found in tournament, display them specifically
     tracked_matches = [p for p in processed if p.get("is_tracked")]
     if tracked_matches:
         print(f"⭐ Tracked Players in this Tournament ({len(tracked_matches)}):")
         for p in tracked_matches:
+            ev_str = f" [{p['event_names'][0]}]" if p.get("event_names") else ""
             n_rank = f"#{p['national_rank']}" if p.get("national_rank") else "Unranked"
             utr_str = f"UTR: {p['utr_singles_display']}" if p.get("utr_singles") else "UTR: -"
             pts_str = f"{p['points']} pts" if p.get("points") is not None else "- pts"
-            print(f"   ★ {p['name']:<22} | Nat. Rank: {n_rank:<8} | {utr_str:<10} | {pts_str:<8} | ID: {p.get('usta_id') or 'N/A'}")
+            print(f"   ★ {p['name']:<20}{ev_str:<28} | Nat. Rank: {n_rank:<8} | {utr_str:<10} | {pts_str:<8} | ID: {p.get('usta_id') or 'N/A'}")
         print()
 
     if not args.no_browser:
