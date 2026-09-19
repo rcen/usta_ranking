@@ -11,3 +11,7 @@ tests/
 .idea/
 tracked_players.txt
 watchlist.txt
+
+# Per-player tournament result data (generated / downloaded)
+results_*.json
+usta_results_*.json

@@ -141,5 +141,53 @@ Output:
 
 ---
 
+## Match Tennis App (MTA) Style Rankings Snapshot & Planning Guide (`mta_snapshot.py`)
+
+Replicates Match Tennis App's **Rankings Snapshot** and adds an actionable **Tournament Planning & Threshold Guide**:
+- **Best 6 Tracking**: Evaluates the rolling 52-week window to identify the top 6 singles tournaments (100%) and top 6 doubles tournaments (15%) counting toward national rankings.
+- **The "Floor" Indicator**: Highlights the 6th counting tournament's score—the exact point threshold a new tournament must beat to increase total ranking points.
+- **🎯 Tournament Planning & Threshold Guide**: Automatically computes the minimum finish needed across Level 7, Level 6, Level 5, and Doubles based on the player's floor:
+  - **Level 7 ROI Analysis**: Instantly flags whether an L7 is worth playing (e.g. if floor &ge; 44, flags as "🚫 Not Recommended / 0 Net Points"; if floor &lt; 44, shows Champion requirement and net gain).
+  - **Level 6 Minimum Finish Threshold**: Calculates the exact round needed to gain ranking points (Quarterfinalist, Consolation Winner, Semifinalist, Finalist, or Champion) and net point gains (+pts).
+  - **Level 5 High-Impact Upside**: Outlines points gained from Round of 16 (132 pts), QF (198 pts), and Champion (660 pts).
+  - **Doubles Strategy**: Highlights open doubles slots with 15% combined ranking points and zero floor penalty against singles scores.
+- **🛡️ Points Defense Roadmap**: Proactively identifies upcoming expiring tournaments (drops in &le; 35d urgent, &le; 75d warning) with specific recommended defense actions (e.g., "Target L6 Finalist before May 2027 to defend 99 pts").
+- **52-Week Expiration Timeline**: Month-by-month drop-off timeline (rolling 12 months) and countdown badges for all counting events.
+- **Player-Isolated Data & Local Caching**: Tournament histories and timelines are kept strictly separate per player (`results_<uaid>.json` on disk and `mta_tournaments_<uaid>` in browser storage).
+- **📋 Paste Results**: Instantly paste copied table rows or JSON directly from the USTA player results tab into the dashboard.
+- **⚡ 1-Click Browser Sync**: Zero-typing console snippet to export live tournament history directly from your logged-in USTA page.
+
+### Run by Player Name:
+```bash
+python mta_snapshot.py "Noah Rao"
+python mta_snapshot.py "Jingyi Lu"
+python mta_snapshot.py "Liam Monagle"
+```
+
+### Run by USTA UAID:
+```bash
+python mta_snapshot.py 2018975354
+```
+
+### Batch Update All Tracked Players:
+```bash
+# Updates Noah Rao, Liam Monagle, Jingyi Lu, Nolan Fugh, Austin He live from USTA
+python mta_snapshot.py --all --no-browser
+```
+
+### Clear Cache & Refresh Clean from USTA:
+```bash
+# Clear local tournament cache and fetch clean official USTA data
+python mta_snapshot.py "Liam Monagle" --clear-cache
+python mta_snapshot.py --all --clear-cache --no-browser
+```
+
+### Load saved tournament results:
+```bash
+python mta_snapshot.py "Noah Rao" --load results_2018975354.json
+```
+
+---
+
 ## License
 MIT License
