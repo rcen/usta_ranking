@@ -146,7 +146,11 @@ DEFAULT_SAMPLE_TOURNAMENTS = [
 
 
 # --------------------------------------------------------------------------
-# USTA PPR Inference Logic (Python backend)
+# USTA Points Inference Logic (Python backend)
+# - L3–L5 use Points Per Round (PPR): fixed points based on finish placement
+# - L6–L7 use Points Per Win (PPW): points per match win, capped at 4 matches
+#   L6: 20 pts/main win, 10 pts/consolation win
+#   L7: 12 pts/main win, 6 pts/consolation win
 # NOTE: This logic is mirrored in JavaScript inside the HTML dashboard template
 # (see inferLevel / inferFinishAndPoints in the parsePastedResults JS block).
 # Any changes to points tables or round-name mapping MUST be applied in both places.
@@ -164,6 +168,49 @@ def _infer_usta_level(lvl_str: str, name: str = "") -> str:
     return "L6"
 
 
+def _is_consolation_round(round_name: str) -> bool:
+    """Returns True if the round name indicates a consolation/compass-secondary bracket."""
+    r = round_name.strip().upper()
+    return r.startswith("C-") or r.startswith("W-")
+
+
+def _calc_ppw(
+    rounds: List[Dict[str, Any]],
+    main_ppw: int,
+    consol_ppw: int,
+    match_cap: int = 4,
+) -> Tuple[str, int]:
+    """Compute Points Per Win for L6/L7 with a match cap.
+
+    Returns (finish_label, total_points).
+    """
+    win_details: List[Tuple[str, int]] = []
+    for r in (rounds or []):
+        if not isinstance(r, dict) or r.get("outcome") != "W":
+            continue
+        rname = (r.get("round") or r.get("roundName") or "").strip().upper()
+        ppw = consol_ppw if _is_consolation_round(rname) else main_ppw
+        win_details.append((rname, ppw))
+
+    total_wins = len(win_details)
+    capped = win_details[:match_cap]
+    pts = sum(p for _, p in capped)
+
+    # Build a descriptive finish label
+    if total_wins == 0:
+        # Find the first round for a label
+        for r in (rounds or []):
+            if isinstance(r, dict):
+                lbl = (r.get("round") or r.get("roundName") or "").strip()
+                if lbl:
+                    return f"{lbl} (0 Wins)", 0
+        return "Main Draw (0 Wins)", 0
+
+    counted = min(total_wins, match_cap)
+    cap_note = f", {match_cap}-match cap" if total_wins > match_cap else ""
+    return f"{total_wins}W ({counted} counted{cap_note})", pts
+
+
 def _infer_usta_finish_and_points(
     level: str,
     rounds: List[Dict[str, Any]],
@@ -172,8 +219,20 @@ def _infer_usta_finish_and_points(
 ) -> Tuple[str, int]:
     """
     Evaluates round-by-round results from USTA play-history to determine
-    the tournament finish label and corresponding PPR points for the given level.
+    the tournament finish label and corresponding ranking points.
+
+    - L6/L7 use Points Per Win (PPW) with a 4-match cap.
+    - L3–L5 use Points Per Round (PPR) based on finish placement.
     """
+    # ── L7: PPW (12 pts/main win, 6 pts/consolation win, 4-match cap) ──
+    if level == "L7":
+        return _calc_ppw(rounds, main_ppw=12, consol_ppw=6)
+
+    # ── L6: PPW (20 pts/main win, 10 pts/consolation win, 4-match cap) ──
+    if level == "L6":
+        return _calc_ppw(rounds, main_ppw=20, consol_ppw=10)
+
+    # ── L3–L5: PPR (Points Per Round) ──
     valid_rounds = [r for r in (rounds or []) if isinstance(r, dict) and r.get("outcome") in ("W", "L")]
     wins = sum(1 for r in valid_rounds if r.get("outcome") == "W")
 
@@ -188,57 +247,11 @@ def _infer_usta_finish_and_points(
     has_sf_loss = any(round_map.get(k) == "L" for k in ("SF", "SEMIFINALS", "E-SF", "E-SEMIFINALS", "PL-SF"))
     has_qf_loss = any(round_map.get(k) == "L" for k in ("QF", "QUARTERFINALS", "E-QF", "E-QUARTERFINALS", "PL-QF"))
     has_c_sf_loss = any(round_map.get(k) == "L" for k in ("C-SF", "C-SEMIFINALS"))
-    has_w_f_loss = any(round_map.get(k) == "L" for k in ("W-F", "W-FINAL"))
-    has_w_sf_loss = round_map.get("W-SF") == "L"
-    has_w_qf = "W-QF" in round_map
-
-    is_flighted = bool(
-        re.search(r'flight|compass|red|blue|white|green', str(flight_name or ''), re.I)
-        or "round robin" in str(draw_type or '').lower()
-    )
 
     def _first_round_label() -> str:
         if valid_rounds:
             return (valid_rounds[0].get("round") or valid_rounds[0].get("roundName") or "Main Draw").strip()
         return "Main Draw"
-
-    # --- Level 7 ---
-    if level == "L7":
-        if has_final_win or (wins >= 4 and not has_final_loss):
-            return f"Champion ({wins} Wins / 1st Place)", 44
-        if has_final_loss or wins == 3:
-            return f"Finalist ({wins} Wins / 2nd Place)", 33
-        if has_sf_loss or wins == 2:
-            return f"Semifinalist ({wins} Wins)", 22
-        if wins == 1:
-            return "1 Match Win", 11
-        return f"{_first_round_label()} (0 Wins)", 0
-
-    # --- Level 6 ---
-    if level == "L6":
-        if has_final_win:
-            if is_flighted:
-                return f"Flight Champion ({wins} Wins)", 124
-            return f"Champion ({wins} Wins / 1st Place)", 165
-        if has_final_loss:
-            return f"Finalist ({wins} Wins / 2nd Place)", 124
-        if has_sf_loss:
-            return f"Semifinalist ({wins} Wins)", 83
-        if has_c_sf_loss:
-            return f"Consolation Semifinalist ({wins} Wins)", 66
-        if has_w_f_loss or has_w_sf_loss:
-            return "West Consolation Finalist", 33
-        if has_qf_loss:
-            if wins >= 2:
-                return f"Playoff Quarterfinalist ({wins} Wins)", 41
-            return f"Quarterfinalist ({wins} Win)", 25
-        if wins >= 2:
-            return f"Consolation ({wins} Wins)", 41
-        if wins == 1:
-            if has_w_qf:
-                return "West Consolation (1 Win)", 25
-            return "1 Match Win", 25
-        return f"{_first_round_label()} (0 Wins)", 0
 
     # --- Level 5 ---
     if level == "L5":
@@ -1233,7 +1246,7 @@ fetch("https://services.usta.com/v1/dataexchange/playhistory", {{
                         <span style="font-weight:700; color:var(--primary);">ℹ️ Official USTA Comparison</span>
                         <span class="badge badge-counting">Sep 09 Official: ${{state.ranking.points}} pts</span>
                     </div>
-                    Official list published Sep 09 has <strong>${{state.ranking.points}} pts</strong>. Modeled Best 6 is <strong>${{state.snapshot.total_points}} pts</strong> (+${{diff}} pts reflects recent events like Sept 12–13 played after Sep 09 and full draw estimates).
+                    Official list has <strong>${{state.ranking.points}} pts</strong>. Modeled Best 6 is <strong>${{state.snapshot.total_points}} pts</strong> (${{diff > 0 ? '+' : ''}}${{diff}} pts). Differences may reflect: bonus points for beating ranked opponents (not available via API), recent events played after the last published list, or draw-format estimation.
                 </div>`;
             }}
 
@@ -1719,11 +1732,13 @@ fetch("https://services.usta.com/v1/dataexchange/playhistory", {{
                     const obj = JSON.parse(raw);
 
                     // -----------------------------------------------------------------
-                    // USTA PPR Inference Logic (JS frontend mirror)
-                    // NOTE: This mirrors the Python functions _infer_usta_level() and
-                    // _infer_usta_finish_and_points() at the top of this file.
-                    // Any changes to points tables or round-name mapping MUST be
-                    // applied in both places.
+                    // USTA Points Inference Logic (JS frontend mirror)
+                    // - L3-L5: PPR (Points Per Round)
+                    // - L6-L7: PPW (Points Per Win, 4-match cap)
+                    //   L6: 20 pts/main win, 10 pts/consolation win
+                    //   L7: 12 pts/main win, 6 pts/consolation win
+                    // NOTE: This mirrors the Python functions _infer_usta_level(),
+                    // _calc_ppw(), and _infer_usta_finish_and_points() at the top.
                     // -----------------------------------------------------------------
 
                     // Helper: infer level code from raw string
@@ -1737,8 +1752,48 @@ fetch("https://services.usta.com/v1/dataexchange/playhistory", {{
                         return 'L6';
                     }}
 
+                    // Helper: check if round name is consolation bracket
+                    function isConsolationRound(rname) {{
+                        const r = (rname || '').trim().toUpperCase();
+                        return r.startsWith('C-') || r.startsWith('W-');
+                    }}
+
+                    // Helper: PPW calculation for L6/L7 with 4-match cap
+                    function calcPPW(rounds, mainPPW, consolPPW, matchCap) {{
+                        matchCap = matchCap || 4;
+                        const winDetails = [];
+                        (rounds || []).forEach(r => {{
+                            if (!r || r.outcome !== 'W') return;
+                            const rname = (r.round || r.roundName || '').trim().toUpperCase();
+                            const ppw = isConsolationRound(rname) ? consolPPW : mainPPW;
+                            winDetails.push({{ rname, ppw }});
+                        }});
+                        const totalWins = winDetails.length;
+                        const capped = winDetails.slice(0, matchCap);
+                        const pts = capped.reduce((s, w) => s + w.ppw, 0);
+                        if (totalWins === 0) {{
+                            // Find first round label
+                            for (const r of (rounds || [])) {{
+                                if (r) {{
+                                    const lbl = (r.round || r.roundName || '').trim();
+                                    if (lbl) return [lbl + ' (0 Wins)', 0];
+                                }}
+                            }}
+                            return ['Main Draw (0 Wins)', 0];
+                        }}
+                        const counted = Math.min(totalWins, matchCap);
+                        const capNote = totalWins > matchCap ? `, ${{matchCap}}-match cap` : '';
+                        return [`${{totalWins}}W (${{counted}} counted${{capNote}})`, pts];
+                    }}
+
                     // Helper: infer finish & points from round results
                     function inferFinishAndPoints(level, rounds, drawType, flightName) {{
+                        // L7: PPW (12 pts/main win, 6 pts/consolation win, 4-match cap)
+                        if (level === 'L7') return calcPPW(rounds, 12, 6);
+                        // L6: PPW (20 pts/main win, 10 pts/consolation win, 4-match cap)
+                        if (level === 'L6') return calcPPW(rounds, 20, 10);
+
+                        // L3-L5: PPR (Points Per Round)
                         const valid = (rounds || []).filter(r => r && (r.outcome === 'W' || r.outcome === 'L'));
                         const wins = valid.filter(r => r.outcome === 'W').length;
                         const rm = {{}};
@@ -1750,29 +1805,7 @@ fetch("https://services.usta.com/v1/dataexchange/playhistory", {{
                         const hasSFL = chk(['SF','SEMIFINALS','E-SF','E-SEMIFINALS','PL-SF'], 'L');
                         const hasQFL = chk(['QF','QUARTERFINALS','E-QF','E-QUARTERFINALS','PL-QF'], 'L');
                         const hasCSFL = chk(['C-SF','C-SEMIFINALS'], 'L');
-                        const hasWFL = chk(['W-F','W-FINAL'], 'L');
-                        const hasWSFL = rm['W-SF'] === 'L';
-                        const hasWQF = 'W-QF' in rm;
-                        const flighted = /flight|compass|red|blue|white|green/i.test(flightName || '') || /round robin/i.test(drawType || '');
 
-                        if (level === 'L7') {{
-                            if (hasFW || (wins >= 4 && !hasFL)) return [`Champion (${{wins}} Wins / 1st Place)`, 44];
-                            if (hasFL || wins === 3) return [`Finalist (${{wins}} Wins / 2nd Place)`, 33];
-                            if (hasSFL || wins === 2) return [`Semifinalist (${{wins}} Wins)`, 22];
-                            if (wins === 1) return ['1 Match Win', 11];
-                            return ['0 Wins', 0];
-                        }}
-                        if (level === 'L6') {{
-                            if (hasFW) return flighted ? [`Flight Champion (${{wins}} Wins)`, 124] : [`Champion (${{wins}} Wins / 1st Place)`, 165];
-                            if (hasFL) return [`Finalist (${{wins}} Wins / 2nd Place)`, 124];
-                            if (hasSFL) return [`Semifinalist (${{wins}} Wins)`, 83];
-                            if (hasCSFL) return [`Consolation Semifinalist (${{wins}} Wins)`, 66];
-                            if (hasWFL || hasWSFL) return ['West Consolation Finalist', 33];
-                            if (hasQFL) return wins >= 2 ? [`Playoff QF (${{wins}} Wins)`, 41] : [`Quarterfinalist (${{wins}} Win)`, 25];
-                            if (wins >= 2) return [`Consolation (${{wins}} Wins)`, 41];
-                            if (wins === 1) return hasWQF ? ['West Consolation (1 Win)', 25] : ['1 Match Win', 25];
-                            return ['0 Wins', 0];
-                        }}
                         if (level === 'L5') {{
                             if (hasFW) return ['Champion (1st Place)', 660];
                             if (hasFL) return ['Finalist (2nd Place)', 495];
