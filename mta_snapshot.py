@@ -29,64 +29,94 @@ if hasattr(sys.stdout, "reconfigure"):
 
 from usta_api import fetch_player_rankings, search_usta_player_by_name, DEFAULT_USER_AGENT
 
-# Official USTA Junior Points Matrix (Reference standard PPR table)
+# Official USTA Junior Points Matrix (Source: junior-tournaments-ranking-system.pdf,
+# "Modified Feed In, Compass Draw, First Match Consolation, Voluntary Consolation,
+# and Single Elimination" table. Values are Points Per Round (PPR) for L1-L5 and
+# Points Per Win (PPW) for L6-L7, plus Champion/Finalist bonus points for L6-L7.)
 USTA_PPR_TABLE = {
     "L7": {
         "name": "Level 7 (Intermediate / Local)",
+        "format": "PPW",
+        "main_win": 12,
+        "consol_win": 6,
+        "champion_bonus": 8,
+        "finalist_bonus": 6,
+        "match_cap": 4,
         "finishes": [
-            {"label": "Champion / 4 Match Wins", "points": 44},
-            {"label": "Finalist / 3 Match Wins", "points": 33},
-            {"label": "Semifinalist / 2 Match Wins", "points": 22},
-            {"label": "1 Match Win", "points": 11},
+            {"label": "Champion (4 Wins + Champion Bonus)", "points": 56},
+            {"label": "Finalist (3 Wins + Finalist Bonus)", "points": 42},
+            {"label": "3 Match Wins", "points": 36},
+            {"label": "2 Match Wins", "points": 24},
+            {"label": "1 Match Win", "points": 12},
             {"label": "0 Match Wins", "points": 0},
         ],
     },
     "L6": {
         "name": "Level 6 (Sectional / Open)",
+        "format": "PPW",
+        "main_win": 20,
+        "consol_win": 10,
+        "champion_bonus": 15,
+        "finalist_bonus": 10,
+        "match_cap": 4,
         "finishes": [
-            {"label": "Champion (4 Wins / 1st Place)", "points": 165},
-            {"label": "Finalist (3 Wins / 2nd Place)", "points": 124},
-            {"label": "3rd Place Playoff Winner", "points": 99},
-            {"label": "4th Place / Semifinalist", "points": 83},
-            {"label": "Consolation Winner / FIC", "points": 66},
-            {"label": "Quarterfinalist / 2 Match Wins", "points": 41},
-            {"label": "1 Match Win", "points": 25},
+            {"label": "Champion (4 Wins + Champion Bonus)", "points": 95},
+            {"label": "Finalist (3 Wins + Finalist Bonus)", "points": 70},
+            {"label": "3 Match Wins", "points": 60},
+            {"label": "2 Match Wins", "points": 40},
+            {"label": "1 Match Win", "points": 20},
             {"label": "0 Match Wins", "points": 0},
         ],
     },
     "L5": {
         "name": "Level 5 (Sectional Championship / Closed)",
+        "format": "PPR",
+        "match_cap": 5,
         "finishes": [
-            {"label": "Champion", "points": 660},
-            {"label": "Finalist", "points": 495},
-            {"label": "3rd Place", "points": 396},
-            {"label": "4th Place", "points": 330},
-            {"label": "5th Place / FIC Champion", "points": 297},
-            {"label": "6th Place / FIC Finalist", "points": 264},
-            {"label": "Quarterfinalist", "points": 198},
-            {"label": "Round of 16", "points": 132},
-            {"label": "Consolation Match Win", "points": 66},
+            {"label": "Champion", "points": 300},
+            {"label": "Finalist", "points": 225},
+            {"label": "3rd Place", "points": 180},
+            {"label": "4th Place / Semifinalist", "points": 150},
+            {"label": "Reached Quarterfinals", "points": 105},
+            {"label": "Reached Round of 16", "points": 54},
+            {"label": "Reached Round of 32", "points": 30},
+            {"label": "Reached Round of 64", "points": 18},
+            {"label": "Reached Round of 128", "points": 12},
+            {"label": "Points Earned for Each Consolation Round", "points": 11},
         ],
     },
     "L4": {
         "name": "Level 4 (Super Sectional / Open)",
+        "format": "PPR",
+        "match_cap": 5,
         "finishes": [
-            {"label": "Champion", "points": 1200},
-            {"label": "Finalist", "points": 900},
-            {"label": "3rd Place", "points": 720},
-            {"label": "4th Place", "points": 600},
-            {"label": "5th Place / FIC Champion", "points": 540},
-            {"label": "Quarterfinalist", "points": 360},
-            {"label": "Round of 16", "points": 240},
+            {"label": "Champion", "points": 540},
+            {"label": "Finalist", "points": 405},
+            {"label": "3rd Place", "points": 324},
+            {"label": "4th Place / Semifinalist", "points": 270},
+            {"label": "Reached Quarterfinals", "points": 189},
+            {"label": "Reached Round of 16", "points": 97},
+            {"label": "Reached Round of 32", "points": 54},
+            {"label": "Reached Round of 64", "points": 32},
+            {"label": "Reached Round of 128", "points": 22},
+            {"label": "Points Earned for Each Consolation Round", "points": 19},
         ],
     },
     "L3": {
         "name": "Level 3 (National Level 3)",
+        "format": "PPR",
+        "match_cap": 5,
         "finishes": [
-            {"label": "Champion", "points": 1800},
-            {"label": "Finalist", "points": 1350},
-            {"label": "3rd Place", "points": 1080},
-            {"label": "Quarterfinalist", "points": 540},
+            {"label": "Champion", "points": 900},
+            {"label": "Finalist", "points": 675},
+            {"label": "3rd Place", "points": 540},
+            {"label": "4th Place / Semifinalist", "points": 450},
+            {"label": "Reached Quarterfinals", "points": 315},
+            {"label": "Reached Round of 16", "points": 162},
+            {"label": "Reached Round of 32", "points": 90},
+            {"label": "Reached Round of 64", "points": 54},
+            {"label": "Reached Round of 128", "points": 36},
+            {"label": "Points Earned for Each Consolation Round", "points": 32},
         ],
     },
 }
@@ -168,10 +198,56 @@ def _infer_usta_level(lvl_str: str, name: str = "") -> str:
     return "L6"
 
 
+# Age divisions used by USTA junior standings. Results can contribute to more
+# than one list: the same/older division receives full credit, while a result
+# from a younger division receives the reduced cross-age credit.
+_AGE_DIVISIONS = ("10", "12", "14", "16", "18")
+
+
+def _age_division_credit(source_age: str, target_age: str) -> float:
+    """Return the credit applied when building a target age standings list."""
+    try:
+        return 1.0 if int(source_age) >= int(target_age) else 0.25
+    except (TypeError, ValueError):
+        return 1.0
+
+
+def _infer_age_group(*sources: str) -> str:
+    """Infer the age division (e.g. "12", "14") from tournament name,
+    division, or matchFormat strings. Returns "" when unknown.
+
+    Handles forms like "Boys 12s", "B12", "12U", "14 & under", "G14".
+    When multiple ages appear (e.g. "Girls 12s & Boys 14s" or "12U 14U 16U"),
+    the smallest age is used, since that is the division the player competed in.
+    """
+    combined = " ".join(str(s or "") for s in sources).upper()
+    found: List[int] = []
+    # "12U", "14 & UNDER", "18S"
+    for m in re.finditer(r'\b(\d{2})\s*(?:U\b|&\s*UNDER|S\b|\b)', combined):
+        age = int(m.group(1))
+        if age in (10, 12, 14, 16, 18):
+            found.append(age)
+    if not found:
+        return ""
+    return str(min(found))
+
+
+# Compass draw bracket prefixes. In a compass, a player who loses in the
+# main (east) bracket drops into a secondary bracket (west/north/south).
+# "E-" = East (main) bracket; "W-"/"N-"/"S-" = compass secondary brackets;
+# "C-" = consolation. "PL-" = playoff (main-draw placement).
+_MAIN_DRAW_PREFIXES = ("E-", "PL-")
+_CONSOLATION_PREFIXES = ("C-", "W-", "N-", "S-", "B-")
+
+
 def _is_consolation_round(round_name: str) -> bool:
-    """Returns True if the round name indicates a consolation/compass-secondary bracket."""
+    """Returns True if the round name indicates a consolation/compass-secondary bracket.
+
+    USTA compass draws use directional prefixes (E- main; W-/N-/S- secondary),
+    consolation uses C-, and B- is used for back-draw rounds.
+    """
     r = round_name.strip().upper()
-    return r.startswith("C-") or r.startswith("W-")
+    return r.startswith(_CONSOLATION_PREFIXES)
 
 
 def _calc_ppw(
@@ -179,8 +255,19 @@ def _calc_ppw(
     main_ppw: int,
     consol_ppw: int,
     match_cap: int = 4,
+    champion_bonus: int = 0,
+    finalist_bonus: int = 0,
 ) -> Tuple[str, int]:
     """Compute Points Per Win for L6/L7 with a match cap.
+
+    Official USTA rules (junior-tournaments-ranking-system.pdf):
+      - L6: 20 pts/main-draw win, 10 pts/consolation win, 4-match cap,
+            +15 Champion Points, +10 Finalist Points
+      - L7: 12 pts/main-draw win,  6 pts/consolation win, 4-match cap,
+            +8 Champion Points, +6 Finalist Points
+
+    Champion/Finalist bonuses only apply when the player wins/loses the final
+    (or equivalent placement match) of the main draw.
 
     Returns (finish_label, total_points).
     """
@@ -206,9 +293,30 @@ def _calc_ppw(
                     return f"{lbl} (0 Wins)", 0
         return "Main Draw (0 Wins)", 0
 
+    # Champion / Finalist bonus points (main-draw final only)
+    round_map: Dict[str, str] = {}
+    for r in (rounds or []):
+        if not isinstance(r, dict):
+            continue
+        key = (r.get("round") or r.get("roundName") or "").strip().upper()
+        if key:
+            round_map[key] = r.get("outcome", "")
+    final_keys = ("F", "FINAL", "E-F", "E-FINAL", "PL-F", "PL-FINAL")
+    won_final = any(round_map.get(k) == "W" for k in final_keys)
+    lost_final = any(round_map.get(k) == "L" for k in final_keys)
+
+    bonus = 0
+    bonus_label = ""
+    if won_final and champion_bonus:
+        bonus = champion_bonus
+        bonus_label = f" + {champion_bonus} Champion"
+    elif lost_final and finalist_bonus:
+        bonus = finalist_bonus
+        bonus_label = f" + {finalist_bonus} Finalist"
+
     counted = min(total_wins, match_cap)
     cap_note = f", {match_cap}-match cap" if total_wins > match_cap else ""
-    return f"{total_wins}W ({counted} counted{cap_note})", pts
+    return f"{total_wins}W ({counted} counted{cap_note}){bonus_label}", pts + bonus
 
 
 def _infer_usta_finish_and_points(
@@ -224,17 +332,67 @@ def _infer_usta_finish_and_points(
     - L6/L7 use Points Per Win (PPW) with a 4-match cap.
     - L3–L5 use Points Per Round (PPR) based on finish placement.
     """
-    # ── L7: PPW (12 pts/main win, 6 pts/consolation win, 4-match cap) ──
+    # ── L7: PPW (12 pts/main win, 6 pts/consolation win, 4-match cap,
+    #         +8 Champion / +6 Finalist bonus) ──
     if level == "L7":
-        return _calc_ppw(rounds, main_ppw=12, consol_ppw=6)
+        return _calc_ppw(
+            rounds, main_ppw=12, consol_ppw=6,
+            champion_bonus=8, finalist_bonus=6,
+        )
 
-    # ── L6: PPW (20 pts/main win, 10 pts/consolation win, 4-match cap) ──
+    # ── L6: PPW (20 pts/main win, 10 pts/consolation win, 4-match cap,
+    #         +15 Champion / +10 Finalist bonus) ──
     if level == "L6":
-        return _calc_ppw(rounds, main_ppw=20, consol_ppw=10)
+        return _calc_ppw(
+            rounds, main_ppw=20, consol_ppw=10,
+            champion_bonus=15, finalist_bonus=10,
+        )
 
     # ── L3–L5: PPR (Points Per Round) ──
+    # Official table values (junior-tournaments-ranking-system.pdf, p.3,
+    # "Modified Feed In, Compass Draw, First Match Consolation, Voluntary
+    # Consolation, and Single Elimination"). Index = level code.
+    PPR_BY_FINISH = {
+        # finish key:        L3,  L4,  L5
+        "champion":       (900, 540, 300),
+        "finalist":       (675, 405, 225),
+        "third":          (540, 324, 180),
+        "fourth_sf":      (450, 270, 150),
+        "quarterfinal":   (315, 189, 105),
+        "r16":            (162,  97,  54),
+        "r32":            ( 90,  54,  30),
+        "r64":            ( 54,  32,  18),
+        "r128":           ( 36,  22,  12),
+        "r256":           ( 18,  11,   6),
+        "consolation_rd": ( 32,  19,  11),
+    }
+    _idx = {"L3": 0, "L4": 1, "L5": 2}.get(level)
+    if _idx is None:
+        return "Unknown Level", 0
+
+    def _ppr(key: str) -> int:
+        return PPR_BY_FINISH[key][_idx]
+
     valid_rounds = [r for r in (rounds or []) if isinstance(r, dict) and r.get("outcome") in ("W", "L")]
     wins = sum(1 for r in valid_rounds if r.get("outcome") == "W")
+
+    def _first_round_label() -> str:
+        if valid_rounds:
+            return (valid_rounds[0].get("round") or valid_rounds[0].get("roundName") or "Main Draw").strip()
+        return "Main Draw"
+
+    # Core USTA ranking rule: A player must win a round to receive any Ranking Points.
+    if wins == 0:
+        return f"{_first_round_label()} (0 Wins)", 0
+
+    main_wins = sum(
+        1 for r in valid_rounds
+        if r.get("outcome") == "W" and not _is_consolation_round(r.get("round") or r.get("roundName") or "")
+    )
+    consol_wins = sum(
+        1 for r in valid_rounds
+        if r.get("outcome") == "W" and _is_consolation_round(r.get("round") or r.get("roundName") or "")
+    )
 
     round_map: Dict[str, str] = {}
     for r in valid_rounds:
@@ -246,54 +404,33 @@ def _infer_usta_finish_and_points(
     has_final_loss = any(round_map.get(k) == "L" for k in ("F", "FINAL", "E-F", "E-FINAL", "PL-F", "PL-FINAL"))
     has_sf_loss = any(round_map.get(k) == "L" for k in ("SF", "SEMIFINALS", "E-SF", "E-SEMIFINALS", "PL-SF"))
     has_qf_loss = any(round_map.get(k) == "L" for k in ("QF", "QUARTERFINALS", "E-QF", "E-QUARTERFINALS", "PL-QF"))
-    has_c_sf_loss = any(round_map.get(k) == "L" for k in ("C-SF", "C-SEMIFINALS"))
+    has_r16_loss = any(round_map.get(k) == "L" for k in ("R16", "E-R16", "PL-R16"))
+    has_r32_loss = any(round_map.get(k) == "L" for k in ("R32", "E-R32", "PL-R32"))
+    has_csf_loss = any(round_map.get(k) == "L" for k in ("C-SF", "C-SEMIFINALS"))
 
-    def _first_round_label() -> str:
-        if valid_rounds:
-            return (valid_rounds[0].get("round") or valid_rounds[0].get("roundName") or "Main Draw").strip()
-        return "Main Draw"
-
-    # --- Level 5 ---
-    if level == "L5":
+    # Main-draw finish hierarchy (only if the player won main-draw matches).
+    if main_wins > 0:
         if has_final_win:
-            return "Champion (1st Place)", 660
+            return "Champion (1st Place)", _ppr("champion")
         if has_final_loss:
-            return "Finalist (2nd Place)", 495
+            return "Finalist (2nd Place)", _ppr("finalist")
         if has_sf_loss:
-            return "Semifinalist", 330
+            return "Semifinalist (4th Place)", _ppr("fourth_sf")
         if has_qf_loss:
-            return "Quarterfinalist", 198
-        if has_c_sf_loss or wins >= 2:
+            return "Quarterfinalist", _ppr("quarterfinal")
+        if has_r16_loss:
+            return "Reached Round of 16", _ppr("r16")
+        if has_r32_loss:
+            return "Reached Round of 32", _ppr("r32")
+
+    # Consolation play only (e.g. lost 1st main match, won in consolation)
+    if consol_wins > 0:
+        if level == "L5" and has_csf_loss:
             return f"Consolation Semifinalist ({wins} Wins)", 66
-        if wins == 1:
-            return "Consolation (1 Win)", 33
-        return f"{_first_round_label()} (0 Wins)", 0
+        consol_pts = _ppr("consolation_rd") * min(consol_wins, 5)
+        return f"Consolation ({consol_wins} Win(s))", consol_pts
 
-    # --- Level 4 ---
-    if level == "L4":
-        if has_final_win:
-            return "Champion", 1200
-        if has_final_loss:
-            return "Finalist", 900
-        if has_sf_loss:
-            return "Semifinalist", 600
-        if wins >= 1:
-            return f"{wins} Match Win(s)", wins * 120
-        return f"{_first_round_label()} (0 Wins)", 0
-
-    # --- Level 3 ---
-    if level == "L3":
-        if has_final_win:
-            return "Champion", 1800
-        if has_final_loss:
-            return "Finalist", 1350
-        if has_sf_loss:
-            return "Semifinalist", 1080
-        if wins >= 1:
-            return f"{wins} Match Win(s)", wins * 180
-        return f"{_first_round_label()} (0 Wins)", 0
-
-    return f"{wins} Wins", wins * 20
+    return f"{_first_round_label()} (0 Wins)", 0
 
 
 def parse_usta_playhistory_data(data: Any) -> List[Dict[str, Any]]:
@@ -368,12 +505,20 @@ def parse_usta_playhistory_data(data: Any) -> List[Dict[str, Any]]:
 
         t_id = ev.get("eventId") or ev.get("id") or ev.get("tournamentId") or f"t_import_{idx}"
 
+        # The API division is authoritative for multi-age event titles.
+        # Fall back to the title only when the payload omits it.
+        age_group = _infer_age_group(ev.get("division", "")) or _infer_age_group(
+            ev.get("name", ""),
+            ev.get("matchFormat", ""),
+        )
+
         tournaments.append({
             "id": t_id,
             "name": (ev.get("name") or ev.get("displayName") or f"Tournament {idx + 1}").strip(),
             "date": date_str,
             "level": lvl,
             "format": fmt,
+            "age_group": age_group,
             "finish": finish,
             "event_points": pts,
             "bonus_points": int(ev.get("bonusPoints") or ev.get("bonus_points") or 0),
@@ -381,6 +526,48 @@ def parse_usta_playhistory_data(data: Any) -> List[Dict[str, Any]]:
         })
 
     return tournaments
+
+
+def _bucket_best6(
+    processed: List[Dict[str, Any]],
+    weight: float = 1.0,
+) -> Dict[str, Any]:
+    """Given processed (scored) tournaments of one format, return the
+    Best-6 counting set, dropped set, weighted sum, floor score, and floor
+    tournament. Mirrors the USTA 100%-singles / 15%-doubles rule.
+    """
+    active = [t for t in processed if not t["is_expired"]]
+    active.sort(key=lambda x: x["total_points"], reverse=True)
+
+    counting = active[:6]
+    for idx, t in enumerate(counting, start=1):
+        t["counting_rank"] = idx
+        t["is_counting"] = True
+        t["effective_points"] = round(t["total_points"] * weight, 1)
+
+    dropped = active[6:]
+    for t in dropped:
+        t["counting_rank"] = None
+        t["is_counting"] = False
+        t["effective_points"] = 0
+
+    raw_sum = sum(t["total_points"] for t in counting)
+    weighted_sum = int(raw_sum * weight + 0.5)
+
+    if len(counting) >= 6:
+        floor_score = counting[5]["total_points"]
+        floor_tournament = counting[5]
+    else:
+        floor_score = 0
+        floor_tournament = None
+
+    return {
+        "counting": counting,
+        "dropped": dropped,
+        "weighted_sum": weighted_sum,
+        "floor_score": floor_score,
+        "floor_tournament": floor_tournament,
+    }
 
 
 def calculate_snapshot(
@@ -395,6 +582,8 @@ def calculate_snapshot(
     - Best 6 doubles results count at 15%.
     - Computes days remaining until expiration with alert statuses.
     - Identifies the 6th tournament "Floor".
+    - Buckets results per age division (12U / 14U / ...) since USTA keeps a
+      separate standings list for each age group.
     """
     if as_of_date is None:
         as_of_date = date.today()
@@ -439,53 +628,66 @@ def calculate_snapshot(
         else:
             processed_singles.append(t_copy)
 
-    # Filter active (not expired) and sort descending by points
-    active_singles = [t for t in processed_singles if not t["is_expired"]]
-    active_singles.sort(key=lambda x: x["total_points"], reverse=True)
+    # Best 6 singles (100%) and doubles (15%)
+    singles_bucket = _bucket_best6(processed_singles, weight=1.0)
+    doubles_bucket = _bucket_best6(processed_doubles, weight=0.15)
 
-    active_doubles = [t for t in processed_doubles if not t["is_expired"]]
-    active_doubles.sort(key=lambda x: x["total_points"], reverse=True)
-
-    # Top 6 singles
-    counting_singles = active_singles[:6]
-    for idx, t in enumerate(counting_singles, start=1):
-        t["counting_rank"] = idx
-        t["is_counting"] = True
-
-    dropped_singles = active_singles[6:]
-    for t in dropped_singles:
-        t["counting_rank"] = None
-        t["is_counting"] = False
-
-    # Top 6 doubles (15% weighting)
-    counting_doubles = active_doubles[:6]
-    for idx, t in enumerate(counting_doubles, start=1):
-        t["counting_rank"] = idx
-        t["is_counting"] = True
-        t["effective_points"] = round(t["total_points"] * 0.15, 1)
-
-    dropped_doubles = active_doubles[6:]
-    for t in dropped_doubles:
-        t["counting_rank"] = None
-        t["is_counting"] = False
-        t["effective_points"] = 0
+    counting_singles = singles_bucket["counting"]
+    dropped_singles = singles_bucket["dropped"]
+    counting_doubles = doubles_bucket["counting"]
+    dropped_doubles = doubles_bucket["dropped"]
 
     # Calculate Totals
-    singles_sum = sum(t["total_points"] for t in counting_singles)
-    doubles_raw_sum = sum(t["total_points"] for t in counting_doubles)
-    doubles_weighted_sum = int(doubles_raw_sum * 0.15 + 0.5)
+    singles_sum = singles_bucket["weighted_sum"]
+    doubles_weighted_sum = doubles_bucket["weighted_sum"]
     total_calculated_points = singles_sum + doubles_weighted_sum
 
-    # Determine "Floor" (score of 6th counting singles tournament)
-    if len(counting_singles) >= 6:
-        floor_score = counting_singles[5]["total_points"]
-        floor_tournament = counting_singles[5]
-    elif len(counting_singles) > 0:
-        floor_score = 0  # Player has fewer than 6, so any new tournament counts 100%!
-        floor_tournament = None
-    else:
-        floor_score = 0
-        floor_tournament = None
+    floor_score = singles_bucket["floor_score"]
+    floor_tournament = singles_bucket["floor_tournament"]
+
+    # ── Per-age-division buckets ──
+    # Build each target list from all age-tagged results. Same/older-age
+    # results count fully; younger-age results receive 25% cross-age credit.
+    age_groups = sorted(
+        {str(t.get("age_group") or "") for t in tournaments} - {""},
+        key=lambda a: int(a),
+    )
+    divisions: Dict[str, Any] = {}
+    for ag in age_groups:
+        ag_singles = []
+        for t in processed_singles:
+            source_age = str(t.get("age_group") or "")
+            if not source_age:
+                continue
+            credited = dict(t)
+            credited["source_age_group"] = source_age
+            credited["age_credit"] = _age_division_credit(source_age, ag)
+            credited["total_points"] = round(t["total_points"] * credited["age_credit"])
+            ag_singles.append(credited)
+        ag_doubles = []
+        for t in processed_doubles:
+            source_age = str(t.get("age_group") or "")
+            if not source_age:
+                continue
+            credited = dict(t)
+            credited["source_age_group"] = source_age
+            credited["age_credit"] = _age_division_credit(source_age, ag)
+            credited["total_points"] = round(t["total_points"] * credited["age_credit"])
+            ag_doubles.append(credited)
+        s_bucket = _bucket_best6(ag_singles, weight=1.0)
+        d_bucket = _bucket_best6(ag_doubles, weight=0.15)
+        divisions[ag] = {
+            "age_group": ag,
+            "label": f"{ag}U",
+            "singles_points": s_bucket["weighted_sum"],
+            "doubles_points": d_bucket["weighted_sum"],
+            "total_points": s_bucket["weighted_sum"] + d_bucket["weighted_sum"],
+            "floor_score": s_bucket["floor_score"],
+            "floor_tournament": s_bucket["floor_tournament"],
+            "counting_singles": s_bucket["counting"],
+            "counting_doubles": d_bucket["counting"],
+            "credit_rule": "100% for same/older division; 25% for younger division",
+        }
 
     # Monthly drop-off timeline (next 12 consecutive calendar months)
     timeline: Dict[str, int] = {}
@@ -528,6 +730,8 @@ def calculate_snapshot(
         "is_partial_history": is_partial_history,
         "timeline": timeline,
         "all_tournaments": processed_singles + processed_doubles,
+        "age_groups": age_groups,
+        "divisions": divisions,
     }
 
 
@@ -641,6 +845,22 @@ def generate_snapshot_html(
         .floor-banner h4 {{ font-size: 1.05rem; font-weight: 700; color: #fff; }}
         .floor-banner p {{ font-size: 0.85rem; color: #cbd5e1; margin-top: 4px; }}
         .floor-num {{ font-size: 2.2rem; font-weight: 900; color: var(--accent); text-align: right; min-width: 80px; }}
+
+        /* Age-Division Breakdown */
+        .division-list {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }}
+        .division-item {{
+            background: linear-gradient(135deg, rgba(56, 189, 248, 0.10) 0%, rgba(30, 41, 59, 0.85) 100%);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 14px 16px;
+        }}
+        .division-header {{ display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }}
+        .division-label {{ font-size: 1.3rem; font-weight: 900; color: var(--primary); }}
+        .division-total {{ font-size: 1.05rem; font-weight: 700; color: #fff; }}
+        .division-stats {{ display: flex; flex-direction: column; gap: 6px; }}
+        .division-stats > div {{ display: flex; justify-content: space-between; align-items: center; font-size: 0.82rem; }}
+        .division-stat-label {{ color: var(--text-muted); }}
+        .division-stat-val {{ color: var(--text); font-weight: 600; }}
 
         /* Top 6 Cards List */
         .top6-list {{ display: flex; flex-direction: column; gap: 10px; }}
@@ -832,6 +1052,19 @@ def generate_snapshot_html(
                     <div class="lbl">Match Record</div>
                 </div>
             </div>
+        </div>
+
+        <!-- Age-Division Breakdown (only when player has >1 age group) -->
+        <div class="card" id="divisionCard" style="display: {'block' if len(snapshot_data.get('age_groups', [])) > 1 else 'none'}; margin-bottom: 24px;">
+            <div class="card-header">
+                <h3>🎂 Age-Division Breakdown</h3>
+                <span class="badge badge-counting">USTA keeps separate standings per age group</span>
+            </div>
+            <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 14px; line-height: 1.45;">
+                USTA cross-age credit is applied to each target list: results from the same or an older division count at 100%,
+                while results from a younger division count at 25%. A 14U win fully helps the 12U ranking; a 12U result receives reduced credit in 14U.
+            </p>
+            <div id="divisionList" class="division-list"></div>
         </div>
 
         <!-- First-Time Import Banner (Visible only when 0 tournaments loaded) -->
@@ -1158,6 +1391,44 @@ fetch("https://services.usta.com/v1/dataexchange/playhistory", {{
             const floor = countingSingles.length >= 6 ? countingSingles[5].total_points : 0;
             const floorTourn = countingSingles.length >= 6 ? countingSingles[5] : null;
 
+            // Per-target-age buckets with USTA cross-age credit.
+            const ageGroups = [...new Set(tournaments.map(t => String(t.age_group || '')).filter(a => a !== ''))]
+                .sort((a, b) => Number(a) - Number(b));
+            const divisions = {{}};
+            ageGroups.forEach(ag => {{
+                const bucket = (arr, weight) => {{
+                    const active = arr.filter(t => !t.is_expired)
+                        .sort((a, b) => b.total_points - a.total_points);
+                    const counting = active.slice(0, 6);
+                    const rawSum = counting.reduce((acc, x) => acc + x.total_points, 0);
+                    const weighted = Math.round(rawSum * weight);
+                    const fl = counting.length >= 6 ? counting[5].total_points : 0;
+                    return {{ counting, weighted, fl }};
+                }};
+                const credit = (sourceAge, targetAge) => {{
+                    const source = Number(sourceAge);
+                    const target = Number(targetAge);
+                    return Number.isFinite(source) && Number.isFinite(target) && source < target ? 0.25 : 1.0;
+                }};
+                const agT = tournaments.filter(t => String(t.age_group || '') !== '')
+                    .map(t => ({{ ...t, total_points: Math.round(Number(t.total_points || 0) * credit(t.age_group, ag)) }}));
+                const sb = bucket(agT.filter(t => (t.format || 'SINGLES').toUpperCase() !== 'DOUBLES'), 1.0);
+                const db = bucket(agT.filter(t => (t.format || 'SINGLES').toUpperCase() === 'DOUBLES'), 0.15);
+                divisions[ag] = {{
+                    age_group: ag,
+                    label: ag + 'U',
+                    singles_points: sb.weighted,
+                    doubles_points: db.weighted,
+                    total_points: sb.weighted + db.weighted,
+                    floor_score: sb.fl,
+                    counting_singles: sb.counting,
+                    counting_doubles: db.counting,
+                    credit_rule: '100% for same/older division; 25% for younger division',
+                }};
+            }});
+            state.snapshot.divisions = divisions;
+            state.snapshot.age_groups = ageGroups;
+
             state.snapshot.counting_singles = countingSingles;
             state.snapshot.counting_doubles = countingDoubles;
             state.snapshot.singles_points = totalSinglesPts;
@@ -1177,11 +1448,63 @@ fetch("https://services.usta.com/v1/dataexchange/playhistory", {{
 
         function renderAll() {{
             renderHero();
+            renderDivisions();
             renderTop6();
             renderTimeline();
             renderTable();
             renderThresholdGuide();
             renderDefenseRoadmap();
+        }}
+
+        function renderDivisions() {{
+            const cardEl = document.getElementById('divisionCard');
+            const listEl = document.getElementById('divisionList');
+            if (!cardEl || !listEl) return;
+
+            // Recompute target-list buckets from the current (possibly edited) tournaments
+            const groups = [...new Set(tournaments.map(t => String(t.age_group || '')).filter(a => a !== ''))]
+                .sort((a, b) => Number(a) - Number(b));
+
+            if (groups.length <= 1) {{
+                cardEl.style.display = 'none';
+                return;
+            }}
+            cardEl.style.display = 'block';
+
+            const bucket = (arr) => {{
+                const active = arr.filter(t => !t.is_expired)
+                    .sort((a, b) => Number(b.total_points || 0) - Number(a.total_points || 0));
+                const counting = active.slice(0, 6);
+                const sum = counting.reduce((acc, x) => acc + Number(x.total_points || 0), 0);
+                const floor = counting.length >= 6 ? Number(counting[5].total_points || 0) : 0;
+                const floorName = counting.length >= 6 ? counting[5].name : null;
+                return {{ counting, sum, floor, floorName }};
+            }};
+
+            listEl.innerHTML = groups.map(ag => {{
+                const credit = (sourceAge, targetAge) => Number(sourceAge) < Number(targetAge) ? 0.25 : 1.0;
+                const credited = tournaments.filter(t => String(t.age_group || '') !== '')
+                    .map(t => ({{ ...t, total_points: Math.round(Number(t.total_points || 0) * credit(t.age_group, ag)) }}));
+                const s = bucket(credited.filter(t => (t.format || 'SINGLES').toUpperCase() !== 'DOUBLES'));
+                const d = bucket(credited.filter(t => (t.format || 'SINGLES').toUpperCase() === 'DOUBLES'));
+                const dblWeighted = Math.round(d.sum * 0.15);
+                const total = s.sum + dblWeighted;
+                const floorText = s.counting.length >= 6
+                    ? `${{s.floor}} pts (lowest of best 6)`
+                    : `0 pts (only ${{s.counting.length}} of 6 loaded)`;
+                return `
+                <div class="division-item">
+                    <div class="division-header">
+                        <span class="division-label">${{ag}}U</span>
+                        <span class="division-total">${{total}} pts</span>
+                    </div>
+                    <div class="division-stats">
+                        <div><span class="division-stat-label">Singles (best 6)</span><span class="division-stat-val">${{s.sum}} pts</span></div>
+                        <div><span class="division-stat-label">Doubles (15%)</span><span class="division-stat-val">${{dblWeighted}} pts</span></div>
+                        <div><span class="division-stat-label">6th-event Floor</span><span class="division-stat-val">${{floorText}}</span></div>
+                    </div>
+                </div>`;
+            }}).join('');
         }}
 
         function renderHero() {{
@@ -1752,15 +2075,21 @@ fetch("https://services.usta.com/v1/dataexchange/playhistory", {{
                         return 'L6';
                     }}
 
+                    // Consolation / compass bracket prefixes.
+                    // E- = East (main) compass bracket; C-/W-/N-/S-/B- = secondary/consolation.
+                    const CONSOL_PREFIXES = ['C-', 'W-', 'N-', 'S-', 'B-'];
+
                     // Helper: check if round name is consolation bracket
                     function isConsolationRound(rname) {{
                         const r = (rname || '').trim().toUpperCase();
-                        return r.startsWith('C-') || r.startsWith('W-');
+                        return CONSOL_PREFIXES.some(p => r.startsWith(p));
                     }}
 
-                    // Helper: PPW calculation for L6/L7 with 4-match cap
-                    function calcPPW(rounds, mainPPW, consolPPW, matchCap) {{
+                    // Helper: PPW calculation for L6/L7 with match cap + champ/finalist bonus
+                    function calcPPW(rounds, mainPPW, consolPPW, matchCap, champBonus, finalBonus) {{
                         matchCap = matchCap || 4;
+                        champBonus = champBonus || 0;
+                        finalBonus = finalBonus || 0;
                         const winDetails = [];
                         (rounds || []).forEach(r => {{
                             if (!r || r.outcome !== 'W') return;
@@ -1770,7 +2099,7 @@ fetch("https://services.usta.com/v1/dataexchange/playhistory", {{
                         }});
                         const totalWins = winDetails.length;
                         const capped = winDetails.slice(0, matchCap);
-                        const pts = capped.reduce((s, w) => s + w.ppw, 0);
+                        let pts = capped.reduce((s, w) => s + w.ppw, 0);
                         if (totalWins === 0) {{
                             // Find first round label
                             for (const r of (rounds || [])) {{
@@ -1781,21 +2110,56 @@ fetch("https://services.usta.com/v1/dataexchange/playhistory", {{
                             }}
                             return ['Main Draw (0 Wins)', 0];
                         }}
+                        // Champion / Finalist bonus (main-draw final only)
+                        const rm = {{}};
+                        (rounds || []).forEach(r => {{
+                            if (!r) return;
+                            const k = (r.round || r.roundName || '').trim().toUpperCase();
+                            if (k) rm[k] = r.outcome;
+                        }});
+                        const fKeys = ['F','FINAL','E-F','E-FINAL','PL-F','PL-FINAL'];
+                        const wonFinal = fKeys.some(k => rm[k] === 'W');
+                        const lostFinal = fKeys.some(k => rm[k] === 'L');
+                        let bonusLabel = '';
+                        if (wonFinal && champBonus) {{ pts += champBonus; bonusLabel = ` + ${{champBonus}} Champion`; }}
+                        else if (lostFinal && finalBonus) {{ pts += finalBonus; bonusLabel = ` + ${{finalBonus}} Finalist`; }}
+
                         const counted = Math.min(totalWins, matchCap);
                         const capNote = totalWins > matchCap ? `, ${{matchCap}}-match cap` : '';
-                        return [`${{totalWins}}W (${{counted}} counted${{capNote}})`, pts];
+                        return [`${{totalWins}}W (${{counted}} counted${{capNote}})${{bonusLabel}}`, pts];
                     }}
 
                     // Helper: infer finish & points from round results
                     function inferFinishAndPoints(level, rounds, drawType, flightName) {{
-                        // L7: PPW (12 pts/main win, 6 pts/consolation win, 4-match cap)
-                        if (level === 'L7') return calcPPW(rounds, 12, 6);
-                        // L6: PPW (20 pts/main win, 10 pts/consolation win, 4-match cap)
-                        if (level === 'L6') return calcPPW(rounds, 20, 10);
+                        // L7: PPW (12/main win, 6/consol win, 4-match cap, +8 Champion, +6 Finalist)
+                        if (level === 'L7') return calcPPW(rounds, 12, 6, 4, 8, 6);
+                        // L6: PPW (20/main win, 10/consol win, 4-match cap, +15 Champion, +10 Finalist)
+                        if (level === 'L6') return calcPPW(rounds, 20, 10, 4, 15, 10);
 
-                        // L3-L5: PPR (Points Per Round)
+                        // L3-L5: PPR (Points Per Round). Official table values
+                        // (junior-tournaments-ranking-system.pdf, p.3).
+                        const PPR = {{
+                            champion:       {{L3: 900, L4: 540, L5: 300}},
+                            finalist:       {{L3: 675, L4: 405, L5: 225}},
+                            third:          {{L3: 540, L4: 324, L5: 180}},
+                            fourth_sf:      {{L3: 450, L4: 270, L5: 150}},
+                            quarterfinal:   {{L3: 315, L4: 189, L5: 105}},
+                            r16:            {{L3: 162, L4:  97, L5:  54}},
+                            r32:            {{L3:  90, L4:  54, L5:  30}},
+                            r64:            {{L3:  54, L4:  32, L5:  18}},
+                            r128:           {{L3:  36, L4:  22, L5:  12}},
+                            consolation_rd: {{L3:  32, L4:  19, L5:  11}}
+                        }};
+                        if (!(level in PPR.champion)) return ['Unknown Level', 0];
+                        const ppr = (k) => PPR[k][level];
+
                         const valid = (rounds || []).filter(r => r && (r.outcome === 'W' || r.outcome === 'L'));
                         const wins = valid.filter(r => r.outcome === 'W').length;
+                        if (wins === 0) return ['0 Wins', 0];
+
+                        const mainWins = valid.filter(r => r.outcome === 'W' && !isConsolationRound(r.round || r.roundName || '')).length;
+                        const consolWins = valid.filter(r => r.outcome === 'W' && isConsolationRound(r.round || r.roundName || '')).length;
+
                         const rm = {{}};
                         valid.forEach(r => {{ const k = (r.round || r.roundName || '').trim().toUpperCase(); if (k) rm[k] = r.outcome; }});
 
@@ -1804,32 +2168,27 @@ fetch("https://services.usta.com/v1/dataexchange/playhistory", {{
                         const hasFL = chk(['F','FINAL','E-F','E-FINAL','PL-F','PL-FINAL'], 'L');
                         const hasSFL = chk(['SF','SEMIFINALS','E-SF','E-SEMIFINALS','PL-SF'], 'L');
                         const hasQFL = chk(['QF','QUARTERFINALS','E-QF','E-QUARTERFINALS','PL-QF'], 'L');
+                        const hasR16L = chk(['R16','E-R16','PL-R16'], 'L');
+                        const hasR32L = chk(['R32','E-R32','PL-R32'], 'L');
                         const hasCSFL = chk(['C-SF','C-SEMIFINALS'], 'L');
 
-                        if (level === 'L5') {{
-                            if (hasFW) return ['Champion (1st Place)', 660];
-                            if (hasFL) return ['Finalist (2nd Place)', 495];
-                            if (hasSFL) return ['Semifinalist', 330];
-                            if (hasQFL) return ['Quarterfinalist', 198];
-                            if (hasCSFL || wins >= 2) return [`Consolation Semifinalist (${{wins}} Wins)`, 66];
-                            if (wins === 1) return ['Consolation (1 Win)', 33];
-                            return ['0 Wins', 0];
+                        // Main-draw finish hierarchy (only if player won in main draw).
+                        if (mainWins > 0) {{
+                            if (hasFW) return ['Champion (1st Place)', ppr('champion')];
+                            if (hasFL) return ['Finalist (2nd Place)', ppr('finalist')];
+                            if (hasSFL) return ['Semifinalist (4th Place)', ppr('fourth_sf')];
+                            if (hasQFL) return ['Quarterfinalist', ppr('quarterfinal')];
+                            if (hasR16L) return ['Reached Round of 16', ppr('r16')];
+                            if (hasR32L) return ['Reached Round of 32', ppr('r32')];
                         }}
-                        if (level === 'L4') {{
-                            if (hasFW) return ['Champion', 1200];
-                            if (hasFL) return ['Finalist', 900];
-                            if (hasSFL) return ['Semifinalist', 600];
-                            if (wins >= 1) return [`${{wins}} Match Win(s)`, wins * 120];
-                            return ['0 Wins', 0];
+
+                        // Consolation play only
+                        if (consolWins > 0) {{
+                            if (level === 'L5' && hasCSFL) return [`Consolation Semifinalist (${{wins}} Wins)`, 66];
+                            return [`Consolation (${{consolWins}} Win(s))`, ppr('consolation_rd') * Math.min(consolWins, 5)];
                         }}
-                        if (level === 'L3') {{
-                            if (hasFW) return ['Champion', 1800];
-                            if (hasFL) return ['Finalist', 1350];
-                            if (hasSFL) return ['Semifinalist', 1080];
-                            if (wins >= 1) return [`${{wins}} Match Win(s)`, wins * 180];
-                            return ['0 Wins', 0];
-                        }}
-                        return [`${{wins}} Wins`, wins * 20];
+
+                        return ['0 Wins', 0];
                     }}
 
                     // Helper: convert raw USTA event objects to normalized tournament dicts
@@ -2233,9 +2592,12 @@ def process_player(
 
     # Load tournament history
     tournaments = []
-    if load_path and os.path.exists(load_path):
-        print(f"📂 Loading tournament results from: {load_path}")
-        tournaments = _load_and_normalize_results(load_path, local_file)
+    if load_path:
+        if os.path.exists(load_path):
+            print(f"📂 Loading tournament results from: {load_path}")
+            tournaments = _load_and_normalize_results(load_path, local_file)
+        else:
+            print(f"⚠️  --load path not found: {load_path}")
 
     if not tournaments:
         # Check if local results_<uaid>.json exists
