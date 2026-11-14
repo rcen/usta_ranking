@@ -357,7 +357,7 @@ def extract_tournament_id(url_or_id: str) -> str:
 
 
 def fetch_tournament_details(tournament_id: str, timeout: int = 15) -> Dict[str, Any]:
-    """Fetches tournament details (name, venue, sanction status, identification code) via Clubspark GraphQL."""
+    """Fetches tournament details (name, venue, sanction status, identification code, and event selection config) via Clubspark GraphQL."""
     tournament_id = extract_tournament_id(tournament_id)
     query = """
     query GetTournament($id: UUID!, $previewMode: Boolean) {
@@ -387,6 +387,24 @@ def fetch_tournament_details(tournament_id: str, timeout: int = 15) -> Dict[str,
             name
             category
           }
+          formatConfiguration {
+            entriesLimit
+            selectionProcess
+          }
+          selectionsFinalised
+          selectionsPublished
+          registrations {
+            id
+            createdAt
+            registrationDate
+            selectionIndex
+            selectionStatus
+            status
+            player {
+              name
+              ustaId
+            }
+          }
         }
       }
     }
@@ -404,6 +422,137 @@ def fetch_tournament_details(tournament_id: str, timeout: int = 15) -> Dict[str,
             return data.get("data", {}).get("publishedTournament") or {}
     except Exception as exc:
         return {"id": tournament_id, "name": f"Tournament {tournament_id}", "error": str(exc)}
+
+
+def is_fcfs_tournament(tournament: Dict[str, Any]) -> bool:
+    """Returns True if any event in the tournament uses First Come, First Served selection."""
+    if not tournament:
+        return False
+    for ev in tournament.get("events") or []:
+        fmt = ev.get("formatConfiguration") or {}
+        if fmt.get("selectionProcess") == "FIRST_COME_FIRST_SERVED":
+            return True
+    return False
+
+
+def format_fcfs_timestamp(iso_str: Optional[str]) -> str:
+    """Formats an ISO-8601 UTC registration timestamp into a concise readable string (YYYY-MM-DD HH:MM UTC)."""
+    if not iso_str:
+        return "-"
+    s = str(iso_str).strip()
+    if "T" in s:
+        date_part, time_part = s.split("T", 1)
+        hh_mm = time_part[:5]
+        return f"{date_part} {hh_mm} UTC"
+    return s
+
+
+def enrich_fcfs_players(tournament: Dict[str, Any], players: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    For First Come, First Served (FIRST_COME_FIRST_SERVED) tournaments only:
+    Computes each player's chronological registration order, timestamp, and selection/alternate status per event.
+    """
+    if not is_fcfs_tournament(tournament) or not players:
+        return players
+
+    # Build per-event lookup maps from event registrations
+    fcfs_by_event_and_uaid: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    fcfs_by_event_and_name: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+    for ev in tournament.get("events") or []:
+        fmt = ev.get("formatConfiguration") or {}
+        if fmt.get("selectionProcess") != "FIRST_COME_FIRST_SERVED":
+            continue
+        eid = ev.get("id")
+        if not eid:
+            continue
+
+        entries_limit = fmt.get("entriesLimit")
+        raw_regs = ev.get("registrations") or []
+        active_regs = [
+            r for r in raw_regs
+            if isinstance(r, dict) and (r.get("status") or "REGISTERED") == "REGISTERED"
+        ]
+        active_regs.sort(key=lambda r: r.get("registrationDate") or r.get("createdAt") or "")
+
+        uaid_map: Dict[str, Dict[str, Any]] = {}
+        name_map: Dict[str, Dict[str, Any]] = {}
+
+        for order_idx, reg in enumerate(active_regs, 1):
+            reg_date = reg.get("registrationDate") or reg.get("createdAt") or ""
+            sel_status = reg.get("selectionStatus")
+            sel_index = reg.get("selectionIndex")
+
+            if entries_limit:
+                is_selected = bool(order_idx <= entries_limit or sel_status == "SELECTED")
+                if is_selected:
+                    alt_num = None
+                    status_label = f"In (#{order_idx}/{entries_limit})"
+                else:
+                    alt_num = order_idx - entries_limit
+                    status_label = f"Alt #{alt_num} (#{order_idx}/{entries_limit})"
+            else:
+                is_selected = bool(sel_status != "UNSELECTED")
+                alt_num = None
+                status_label = f"#{order_idx}"
+
+            info = {
+                "order": order_idx,
+                "entries_limit": entries_limit,
+                "registration_date": reg_date,
+                "registration_display": format_fcfs_timestamp(reg_date),
+                "selection_status": sel_status,
+                "selection_index": sel_index,
+                "is_selected": is_selected,
+                "alternate_number": alt_num,
+                "status_label": status_label,
+            }
+
+            p_obj = reg.get("player") or {}
+            p_uaid = str(p_obj.get("ustaId") or "").strip()
+            p_name = (p_obj.get("name") or "").strip().lower()
+            if p_uaid:
+                uaid_map[p_uaid] = info
+            if p_name:
+                name_map[p_name] = info
+
+        fcfs_by_event_and_uaid[eid] = uaid_map
+        fcfs_by_event_and_name[eid] = name_map
+
+    enriched = []
+    for p in players:
+        p_copy = dict(p)
+        uid = str(p_copy.get("usta_id") or "").strip()
+        pname = (p_copy.get("name") or "").strip().lower()
+        p_eids = p_copy.get("event_ids") or [e.get("id") for e in (p_copy.get("events") or []) if e.get("id")]
+
+        by_event: Dict[str, Dict[str, Any]] = dict(p_copy.get("fcfs_by_event") or {})
+        for eid in p_eids:
+            if eid in fcfs_by_event_and_uaid:
+                matched_info = None
+                if uid and uid in fcfs_by_event_and_uaid[eid]:
+                    matched_info = fcfs_by_event_and_uaid[eid][uid]
+                elif pname and pname in fcfs_by_event_and_name[eid]:
+                    matched_info = fcfs_by_event_and_name[eid][pname]
+                if matched_info:
+                    by_event[eid] = matched_info
+
+        p_copy["fcfs_by_event"] = by_event
+        if by_event:
+            first_eid = next(iter(by_event))
+            primary = by_event[first_eid]
+            p_copy["fcfs_order"] = primary["order"]
+            p_copy["fcfs_limit"] = primary["entries_limit"]
+            p_copy["fcfs_registration_date"] = primary["registration_date"]
+            p_copy["fcfs_registration_display"] = primary["registration_display"]
+            p_copy["fcfs_selection_status"] = primary["selection_status"]
+            p_copy["fcfs_is_selected"] = primary["is_selected"]
+            p_copy["fcfs_alternate_number"] = primary["alternate_number"]
+            p_copy["fcfs_status_label"] = primary["status_label"]
+
+        enriched.append(p_copy)
+
+    return enriched
 
 
 def fetch_tournament_players(tournament_id: str, timeout: int = 15) -> List[Dict[str, Any]]:
@@ -549,6 +698,9 @@ def fetch_tournament_roster_with_rankings(
             if on_progress:
                 on_progress(completed_count, total_players, p_res.get("name", ""))
 
+    if is_fcfs_tournament(details):
+        enriched_players = enrich_fcfs_players(details, enriched_players)
+
     return {"tournament": details, "players": enriched_players}
 
 
@@ -628,7 +780,6 @@ def process_player_rankings(
     return processed
 
 
-
 def generate_html(
     tournament: Dict[str, Any],
     players: List[Dict[str, Any]],
@@ -636,11 +787,17 @@ def generate_html(
     tracked_players: Optional[Set[str]] = None,
 ) -> str:
     """Creates a standalone, interactive HTML dashboard with multi-division support."""
+    is_fcfs = is_fcfs_tournament(tournament)
+    if is_fcfs:
+        players = enrich_fcfs_players(tournament, players)
+
     processed = process_player_rankings(players, target_list, tracked_players=tracked_players)
     total_players = len(processed)
     ranked = [p for p in processed if p["has_target_rank"]]
     best_rank = min((p["national_rank"] for p in ranked if p["national_rank"]), default="N/A")
     tracked_count = sum(1 for p in processed if p.get("is_tracked"))
+    fcfs_in_count = sum(1 for p in processed if p.get("fcfs_is_selected") is True) if is_fcfs else 0
+    fcfs_alt_count = sum(1 for p in processed if p.get("fcfs_is_selected") is False) if is_fcfs else 0
     t_name = tournament.get("name") or f"Tournament {tournament.get('id', '')}"
     t_org = tournament.get("organisation", {}).get("name") or "USTA Tournament"
     t_id = tournament.get("id", "")
@@ -648,26 +805,63 @@ def generate_html(
 
     events_raw = tournament.get("events") or []
     event_list = []
+    fcfs_limits = []
     for ev in events_raw:
         eid = ev.get("id")
         edisp = (ev.get("division") or {}).get("displayString") or f"Event {eid[:8]}"
         ev_target = get_event_target_list(ev)
         p_count = sum(1 for p in processed if eid in p.get("event_ids", []))
+        fmt = ev.get("formatConfiguration") or {}
+        ev_is_fcfs = fmt.get("selectionProcess") == "FIRST_COME_FIRST_SERVED"
+        ev_limit = fmt.get("entriesLimit")
+        if ev_is_fcfs and ev_limit:
+            fcfs_limits.append(ev_limit)
         event_list.append({
             "id": eid,
             "name": edisp,
             "targetList": ev_target,
             "playerCount": p_count,
+            "isFcfs": ev_is_fcfs,
+            "entriesLimit": ev_limit,
         })
 
+    # Strip verbose raw event registrations from embedded tournament object to keep HTML lean
+    tournament_clean = dict(tournament)
+    if "events" in tournament_clean and isinstance(tournament_clean["events"], list):
+        tournament_clean["events"] = [
+            {k: v for k, v in ev.items() if k != "registrations"}
+            for ev in tournament_clean["events"]
+        ]
+
     client_json = json.dumps({
-        "tournament": tournament,
+        "tournament": tournament_clean,
+        "isFcfs": is_fcfs,
         "targetList": target_list,
         "events": event_list,
         "players": processed
     }, indent=2)
 
     has_multi_events = len(event_list) > 1
+    fcfs_cap_str = f" (First {fcfs_limits[0]} per division)" if fcfs_limits and len(set(fcfs_limits)) == 1 else ""
+    fcfs_header_badge = (
+        f' <span class="badge badge-fcfs-header" title="Selection Process: First Come, First Served">⚡ First Come, First Served{fcfs_cap_str}</span>'
+        if is_fcfs else ""
+    )
+    fcfs_stat_card = (
+        f'<div class="stat" id="statFcfsBox"><div class="stat-lbl">FCFS Selection</div>'
+        f'<div class="stat-val" id="statFcfs" style="color: #16a34a;">{fcfs_in_count} In / {fcfs_alt_count} Alt</div></div>'
+        if is_fcfs else ""
+    )
+    fcfs_filter_options = (
+        f'<option value="fcfs_in" id="optFcfsIn">✅ FCFS In ({fcfs_in_count})</option>'
+        f'<option value="fcfs_alt" id="optFcfsAlt">⏳ FCFS Alternates ({fcfs_alt_count})</option>'
+        if is_fcfs else ""
+    )
+    fcfs_table_headers = (
+        '<th id="thFcfsStatus" onclick="sortT(\'fcfs_order\', this)">FCFS Status</th>'
+        '<th id="thFcfsDate" onclick="sortT(\'fcfs_date\', this)">Registered (UTC)</th>'
+        if is_fcfs else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -685,6 +879,9 @@ def generate_html(
         .sub {{ color: #94a3b8; font-size: 0.95rem; display: flex; gap: 14px; flex-wrap: wrap; }}
         .badge {{ display: inline-flex; padding: 3px 8px; border-radius: 9999px; font-size: 0.75rem; font-weight: 600; text-transform: uppercase; }}
         .badge-court {{ background: rgba(34,197,94,0.2); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }}
+        .badge-fcfs-header {{ background: rgba(250,204,21,0.18); color: #fde047; border: 1px solid rgba(250,204,21,0.45); margin-left: 6px; }}
+        .badge-fcfs-in {{ background: #dcfce7; color: #15803d; border: 1px solid #86efac; font-weight: 700; text-transform: none; }}
+        .badge-fcfs-alt {{ background: #fef3c7; color: #b45309; border: 1px solid #fde68a; font-weight: 700; text-transform: none; }}
         .badge-section {{ background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }}
         .badge-unranked {{ background: #f1f5f9; color: #64748b; }}
         .badge-utr {{ background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; font-weight: 700; }}
@@ -732,7 +929,7 @@ def generate_html(
 <body>
     <div class="container">
         <header>
-            <span class="badge badge-court">USTA Standings</span>
+            <span class="badge badge-court">USTA Standings</span>{fcfs_header_badge}
             <h1>{t_name}</h1>
             <div class="sub">
                 <span>📍 {t_org}</span>
@@ -754,6 +951,7 @@ def generate_html(
             <div class="stat"><div class="stat-lbl">Ranked Players</div><div class="stat-val" id="statRanked" style="color: var(--primary);">{len(ranked)}</div></div>
             <div class="stat"><div class="stat-lbl">Top National Rank</div><div class="stat-val" id="statBestRank" style="color: #16a34a;">#{best_rank}</div></div>
             <div class="stat"><div class="stat-lbl">Unranked</div><div class="stat-val" id="statUnranked" style="color: var(--muted);">{total_players - len(ranked)}</div></div>
+            {fcfs_stat_card}
             <div class="stat" id="statTrackedBox" style="{'' if tracked_count > 0 else 'display:none;'}"><div class="stat-lbl">Tracked Players</div><div class="stat-val" id="statTracked" style="color: #d97706;">★ {tracked_count}</div></div>
         </div>
 
@@ -763,6 +961,7 @@ def generate_html(
                 <option value="all" id="optAll">All Players ({total_players})</option>
                 <option value="ranked" id="optRanked">Ranked Only ({len(ranked)})</option>
                 <option value="unranked" id="optUnranked">Unranked Only ({total_players - len(ranked)})</option>
+                {fcfs_filter_options}
                 {f'<option value="tracked" id="optTracked">⭐ Tracked Only ({tracked_count})</option>' if tracked_count > 0 else ''}
             </select>
             <button onclick="exportCSV()">Export CSV</button>
@@ -774,6 +973,7 @@ def generate_html(
                     <tr>
                         <th onclick="sortT('pos', this)">#</th>
                         <th onclick="sortT('name', this)">Player Name</th>
+                        {fcfs_table_headers}
                         <th onclick="sortT('utr', this)">UTR</th>
                         <th onclick="sortT('national_rank', this)" class="sorted-asc">Nat. Rank</th>
                         <th onclick="sortT('section_rank', this)">Sec. Rank</th>
@@ -824,6 +1024,26 @@ def generate_html(
             return {{ hasRank: false, rank: null, secRank: null, pts: null, wins: 0, losses: 0 }};
         }}
 
+        function getPlayerFcfsInfo(p, eventId) {{
+            if (!data.isFcfs) return null;
+            if (eventId && eventId !== 'all' && p.fcfs_by_event && p.fcfs_by_event[eventId]) {{
+                return p.fcfs_by_event[eventId];
+            }}
+            if (p.fcfs_order !== undefined && p.fcfs_order !== null) {{
+                return {{
+                    order: p.fcfs_order,
+                    entries_limit: p.fcfs_limit,
+                    registration_date: p.fcfs_registration_date,
+                    registration_display: p.fcfs_registration_display,
+                    selection_status: p.fcfs_selection_status,
+                    is_selected: p.fcfs_is_selected,
+                    alternate_number: p.fcfs_alternate_number,
+                    status_label: p.fcfs_status_label,
+                }};
+            }}
+            return null;
+        }}
+
         function renderTabs() {{
             if (!data.events || data.events.length <= 1) return;
             const container = document.getElementById('tabsBox');
@@ -858,7 +1078,8 @@ def generate_html(
             const bannerLbl = document.getElementById('targetLabel');
             if (bannerLbl) {{
                 if (activeEvent) {{
-                    bannerLbl.innerText = `${{activeEvent.name}} — ${{activeTargetList}}`;
+                    const capSuffix = (activeEvent.isFcfs && activeEvent.entriesLimit) ? ` • FCFS Cap: ${{activeEvent.entriesLimit}}` : '';
+                    bannerLbl.innerText = `${{activeEvent.name}} — ${{activeTargetList}}${{capSuffix}}`;
                 }} else if (hasMultipleEvents) {{
                     bannerLbl.innerText = `All Divisions (Rankings evaluated by each player's division)`;
                 }} else {{
@@ -872,10 +1093,11 @@ def generate_html(
                 eventPlayers = data.players.filter(p => (p.event_ids || []).includes(activeEventId));
             }}
 
-            // Map each player with their active rank for this event view
+            // Map each player with their active rank and FCFS status for this event view
             const evaluatedList = eventPlayers.map(p => {{
                 const targetToUse = activeEvent ? activeTargetList : (p.target_list || activeTargetList);
                 const rInfo = getPlayerEventRank(p, targetToUse);
+                const fcfsInfo = getPlayerFcfsInfo(p, activeEventId);
                 return {{
                     ...p,
                     eval_has_rank: rInfo.hasRank,
@@ -884,6 +1106,12 @@ def generate_html(
                     eval_points: rInfo.pts,
                     eval_wins: rInfo.wins,
                     eval_losses: rInfo.losses,
+                    eval_fcfs_order: fcfsInfo ? fcfsInfo.order : null,
+                    eval_fcfs_limit: fcfsInfo ? fcfsInfo.entries_limit : null,
+                    eval_fcfs_date: fcfsInfo ? fcfsInfo.registration_date : '',
+                    eval_fcfs_display: fcfsInfo ? fcfsInfo.registration_display : '-',
+                    eval_fcfs_selected: fcfsInfo ? fcfsInfo.is_selected : null,
+                    eval_fcfs_label: fcfsInfo ? fcfsInfo.status_label : '-',
                 }};
             }});
 
@@ -894,11 +1122,17 @@ def generate_html(
             const bestRankInEvent = validRanks.length ? Math.min(...validRanks) : 'N/A';
             const unrankedInEvent = totalInEvent - rankedInEvent.length;
             const trackedInEvent = evaluatedList.filter(p => p.is_tracked).length;
+            const fcfsInCount = evaluatedList.filter(p => p.eval_fcfs_selected === true).length;
+            const fcfsAltCount = evaluatedList.filter(p => p.eval_fcfs_selected === false).length;
 
             document.getElementById('statTotal').innerText = totalInEvent;
             document.getElementById('statRanked').innerText = rankedInEvent.length;
             document.getElementById('statBestRank').innerText = bestRankInEvent !== 'N/A' ? '#' + bestRankInEvent : 'N/A';
             document.getElementById('statUnranked').innerText = unrankedInEvent;
+            const statFcfs = document.getElementById('statFcfs');
+            if (statFcfs) {{
+                statFcfs.innerText = `${{fcfsInCount}} In / ${{fcfsAltCount}} Alt`;
+            }}
             const statTrackedBox = document.getElementById('statTrackedBox');
             if (statTrackedBox) {{
                 statTrackedBox.style.display = trackedInEvent > 0 ? '' : 'none';
@@ -913,6 +1147,10 @@ def generate_html(
             if (optRanked) optRanked.innerText = `Ranked Only (${{rankedInEvent.length}})`;
             const optUnranked = document.getElementById('optUnranked');
             if (optUnranked) optUnranked.innerText = `Unranked Only (${{unrankedInEvent}})`;
+            const optFcfsIn = document.getElementById('optFcfsIn');
+            if (optFcfsIn) optFcfsIn.innerText = `✅ FCFS In (${{fcfsInCount}})`;
+            const optFcfsAlt = document.getElementById('optFcfsAlt');
+            if (optFcfsAlt) optFcfsAlt.innerText = `⏳ FCFS Alternates (${{fcfsAltCount}})`;
             const optTracked = document.getElementById('optTracked');
             if (optTracked) optTracked.innerText = `⭐ Tracked Only (${{trackedInEvent}})`;
 
@@ -920,6 +1158,8 @@ def generate_html(
             let list = evaluatedList.filter(p => {{
                 if (status === 'ranked' && !p.eval_has_rank) return false;
                 if (status === 'unranked' && p.eval_has_rank) return false;
+                if (status === 'fcfs_in' && p.eval_fcfs_selected !== true) return false;
+                if (status === 'fcfs_alt' && p.eval_fcfs_selected !== false) return false;
                 if (status === 'tracked' && !p.is_tracked) return false;
                 if (!search) return true;
                 return (p.name||'').toLowerCase().includes(search) || 
@@ -943,6 +1183,12 @@ def generate_html(
                 }} else if (sortCol === 'utr') {{
                     valA = a.utr_singles ?? a.utr_doubles ?? -1;
                     valB = b.utr_singles ?? b.utr_doubles ?? -1;
+                }} else if (sortCol === 'fcfs_order') {{
+                    valA = a.eval_fcfs_order ?? 999999;
+                    valB = b.eval_fcfs_order ?? 999999;
+                }} else if (sortCol === 'fcfs_date') {{
+                    valA = a.eval_fcfs_date || '9999';
+                    valB = b.eval_fcfs_date || '9999';
                 }} else if (sortCol === 'event') {{
                     valA = a.event_names?.[0] || '';
                     valB = b.event_names?.[0] || '';
@@ -974,6 +1220,18 @@ def generate_html(
                     utrCell = `<a href="${{utrUrl}}" target="_blank" style="text-decoration:none; display:inline-flex; align-items:center; gap:4px;">${{badges.join('')}}</a>`;
                 }}
 
+                let fcfsCells = '';
+                if (data.isFcfs) {{
+                    let statusBadge = '<span style="color:var(--muted);">-</span>';
+                    if (p.eval_fcfs_order !== null && p.eval_fcfs_order !== undefined) {{
+                        const cls = p.eval_fcfs_selected ? 'badge-fcfs-in' : 'badge-fcfs-alt';
+                        const icon = p.eval_fcfs_selected ? '✓ ' : '⏳ ';
+                        statusBadge = `<span class="badge ${{cls}}" title="Registration order #${{p.eval_fcfs_order}}">${{icon}}${{p.eval_fcfs_label}}</span>`;
+                    }}
+                    const dateCell = `<span style="color:var(--muted); font-size:0.82rem; white-space:nowrap;" title="${{p.eval_fcfs_date || ''}}">${{p.eval_fcfs_display || '-'}}</span>`;
+                    fcfsCells = `<td>${{statusBadge}}</td><td>${{dateCell}}</td>`;
+                }}
+
                 const rec = p.eval_has_rank ? `${{p.eval_wins}}W - ${{p.eval_losses}}L` : '-';
                 const loc = [p.city, p.state].filter(Boolean).join(', ') || '-';
                 const link = p.profile_url ? `<a class="pname" href="${{p.profile_url}}" target="_blank" title="USTA ID: ${{p.usta_id || 'N/A'}}">${{p.name}} ↗</a>` : p.name;
@@ -988,6 +1246,7 @@ def generate_html(
                 return `<tr ${{rowClass}}>
                     <td style="color:var(--muted); font-weight:700;">${{idx + 1}}</td>
                     <td>${{starIcon}}${{link}}</td>
+                    ${{fcfsCells}}
                     <td>${{utrCell}}</td>
                     <td>${{nRank}}</td>
                     <td>${{sRank}}</td>
@@ -1045,35 +1304,48 @@ def generate_html(
             const evaluatedList = eventPlayers.map(p => {{
                 const targetToUse = activeEvent ? activeTargetList : (p.target_list || activeTargetList);
                 const rInfo = getPlayerEventRank(p, targetToUse);
+                const fcfsInfo = getPlayerFcfsInfo(p, activeEventId);
                 return {{
                     ...p,
                     eval_has_rank: rInfo.hasRank,
                     eval_national_rank: rInfo.rank,
                     eval_section_rank: rInfo.secRank,
                     eval_points: rInfo.pts,
+                    eval_fcfs_order: fcfsInfo ? fcfsInfo.order : '',
+                    eval_fcfs_label: fcfsInfo ? fcfsInfo.status_label : '',
+                    eval_fcfs_date: fcfsInfo ? fcfsInfo.registration_date : '',
+                    eval_fcfs_selected: fcfsInfo ? fcfsInfo.is_selected : null,
                 }};
             }});
             const list = evaluatedList.filter(p => {{
                 if (status === 'ranked' && !p.eval_has_rank) return false;
                 if (status === 'unranked' && p.eval_has_rank) return false;
+                if (status === 'fcfs_in' && p.eval_fcfs_selected !== true) return false;
+                if (status === 'fcfs_alt' && p.eval_fcfs_selected !== false) return false;
                 if (status === 'tracked' && !p.is_tracked) return false;
                 if (!search) return true;
                 return (p.name||'').toLowerCase().includes(search) || (p.city||'').toLowerCase().includes(search);
             }});
-            const rows = list.map((p, i) => [
-                i+1,
-                `"${{p.name}}"`,
-                p.utr_singles||'',
-                p.utr_doubles||'',
-                p.eval_national_rank||'',
-                p.eval_section_rank||'',
-                p.eval_points||'',
-                `"${{p.city||''}}"`,
-                `"${{(p.event_names && p.event_names[0]) || ''}}"`,
-                p.usta_id||'',
-                p.is_tracked ? 'YES' : 'NO'
-            ]);
-            const csv = "Position,Name,UTR Singles,UTR Doubles,National Rank,Section Rank,Points,City,Event,USTA ID,Tracked\\n" + rows.map(r => r.join(',')).join('\\n');
+            const rows = list.map((p, i) => {{
+                const base = [i+1, `"${{p.name}}"`];
+                if (data.isFcfs) {{
+                    base.push(p.eval_fcfs_order || '', `"${{p.eval_fcfs_label || ''}}"`, `"${{p.eval_fcfs_date || ''}}"`);
+                }}
+                base.push(
+                    p.utr_singles||'',
+                    p.utr_doubles||'',
+                    p.eval_national_rank||'',
+                    p.eval_section_rank||'',
+                    p.eval_points||'',
+                    `"${{p.city||''}}"`,
+                    `"${{(p.event_names && p.event_names[0]) || ''}}"`,
+                    p.usta_id||'',
+                    p.is_tracked ? 'YES' : 'NO'
+                );
+                return base;
+            }});
+            const fcfsHeaders = data.isFcfs ? "FCFS Order,FCFS Status,Registered At (UTC)," : "";
+            const csv = `Position,Name,${{fcfsHeaders}}UTR Singles,UTR Doubles,National Rank,Section Rank,Points,City,Event,USTA ID,Tracked\\n` + rows.map(r => r.join(',')).join('\\n');
             const a = document.createElement('a');
             a.href = 'data:text/csv;charset=utf-8,' + encodeURI(csv);
             a.download = `${{activeEventId !== 'all' ? 'usta_standings_' + activeEventId : 'usta_standings'}}.csv`;
@@ -1191,7 +1463,19 @@ def main():
     else:
         target_list = resolve_target_list(None, t_name)
 
+    is_fcfs = is_fcfs_tournament(t_details)
+    if is_fcfs:
+        players = enrich_fcfs_players(t_details, players)
+
     print(f"✅ Loaded '{t_name}' with {len(players)} players.")
+    if is_fcfs:
+        limits = [
+            (ev.get("formatConfiguration") or {}).get("entriesLimit")
+            for ev in events_raw
+            if (ev.get("formatConfiguration") or {}).get("selectionProcess") == "FIRST_COME_FIRST_SERVED"
+        ]
+        cap_info = f" (Draw Limit: {limits[0]} per division)" if limits and limits[0] else ""
+        print(f"⚡ Selection Process: First Come, First Served{cap_info}")
     if target_list:
         print(f"🎯 Target List: '{target_list}'")
     else:
@@ -1225,14 +1509,17 @@ def main():
             for idx, p in enumerate(ev_ranked[:5], 1):
                 star = "⭐ " if p.get("is_tracked") else "   "
                 utr_str = f"UTR: {p['utr_singles_display']}" if p.get("utr_singles") else "UTR: -"
-                print(f"    {star}{idx}. {p['name']:<20} | Nat. Rank: #{p['national_rank']:<5} | {utr_str:<10} | Pts: {p['points'] or 0:<4}")
+                fcfs_ev = (p.get("fcfs_by_event") or {}).get(eid)
+                fcfs_col = f" | FCFS: {fcfs_ev['status_label']:<15}" if (is_fcfs and fcfs_ev) else ""
+                print(f"    {star}{idx}. {p['name']:<20} | Nat. Rank: #{p['national_rank']:<5} | {utr_str:<10} | Pts: {p['points'] or 0:<4}{fcfs_col}")
         print()
     else:
         print(f"\n🏆 Top 5 Players:")
         for idx, p in enumerate(ranked[:5], 1):
             star = "⭐ " if p.get("is_tracked") else "   "
             utr_str = f"UTR: {p['utr_singles_display']}" if p.get("utr_singles") else "UTR: -"
-            print(f"  {star}{idx}. {p['name']:<22} | Nat. Rank: #{p['national_rank']:<5} | {utr_str:<10} | Pts: {p['points'] or 0:<4}")
+            fcfs_col = f" | FCFS: {p.get('fcfs_status_label', '-'):<15}" if is_fcfs else ""
+            print(f"  {star}{idx}. {p['name']:<22} | Nat. Rank: #{p['national_rank']:<5} | {utr_str:<10} | Pts: {p['points'] or 0:<4}{fcfs_col}")
         print(f"Total: {len(ranked)} ranked / {len(players)} players.\n")
 
     # If tracked players found in tournament, display them specifically
@@ -1244,7 +1531,11 @@ def main():
             n_rank = f"#{p['national_rank']}" if p.get("national_rank") else "Unranked"
             utr_str = f"UTR: {p['utr_singles_display']}" if p.get("utr_singles") else "UTR: -"
             pts_str = f"{p['points']} pts" if p.get("points") is not None else "- pts"
-            print(f"   ★ {p['name']:<20}{ev_str:<28} | Nat. Rank: {n_rank:<8} | {utr_str:<10} | {pts_str:<8} | ID: {p.get('usta_id') or 'N/A'}")
+            if is_fcfs and p.get("fcfs_status_label"):
+                fcfs_str = f" | FCFS: {p['fcfs_status_label']} ({p.get('fcfs_registration_display', '-')})"
+            else:
+                fcfs_str = ""
+            print(f"   ★ {p['name']:<20}{ev_str:<28} | Nat. Rank: {n_rank:<8} | {utr_str:<10} | {pts_str:<8}{fcfs_str} | ID: {p.get('usta_id') or 'N/A'}")
         print()
 
     if not args.no_browser:
