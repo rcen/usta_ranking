@@ -10,12 +10,13 @@ Pure Python standard library (no pip packages required).
 
 import json
 import re
+import time
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
 UTR_SEARCH_URL = "https://app.utrsports.net/api/v2/search/players?query="
-UTR_PLAYER_V2_URL = "https://app.utrsports.net/api/v2/player/"
+UTR_PLAYER_PROFILE_URL = "https://api.utrsports.net/v1/player/{}/profile"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -59,103 +60,6 @@ def search_utr_player(
     state: Optional[str] = None,
     timeout: int = 10,
 ) -> Optional[Dict[str, Any]]:
-    """
-    Searches UTR Sports directory for a player by name and selects the best candidate
-    matching the optional city and state.
-    """
-    clean_name = name.strip()
-    if not clean_name:
-        return None
-
-    encoded_query = urllib.parse.quote(clean_name)
-    url = f"{UTR_SEARCH_URL}{encoded_query}"
-    headers = {
-        "User-Agent": DEFAULT_USER_AGENT,
-        "Accept": "application/json, text/plain, */*",
-        "Referer": "https://app.utrsports.net/",
-    }
-
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
-
-    hits = data.get("hits") or []
-    if not hits:
-        return None
-
-    norm_target_loc = _normalize_location_text(city, state)
-    candidates = []
-    for h in hits:
-        source = h.get("source") or {}
-        first = (source.get("firstName") or "").strip().lower()
-        last = (source.get("lastName") or "").strip().lower()
-        full = f"{first} {last}".strip()
-
-        # Check name resemblance
-        if not all(p in full for p in target_name_parts):
-            # Check if at least last name matches
-            if target_name_parts and target_name_parts[-1] != last:
-                continue
-
-        pid = str(h.get("id") or "").strip()
-        loc_display = ((source.get("location") or {}).get("display") or "").strip()
-        is_rated = source.get("ratingStatusSingles") == "Rated" or source.get("ratingStatusDoubles") == "Rated"
-        has_rating = (source.get("singlesUtr") or 0) > 0 or source.get("threeMonthRating") is not None
-        progress = max(source.get("ratingProgressSingles") or 0, source.get("ratingProgressDoubles") or 0)
-
-        candidates.append({
-            "id": pid,
-            "name": f"{source.get('firstName', '')} {source.get('lastName', '')}".strip(),
-            "location": loc_display,
-            "age": source.get("age"),
-            "gender": source.get("gender"),
-            "is_rated": is_rated,
-            "has_rating": has_rating,
-            "progress": progress,
-        })
-
-    if not candidates:
-        first_hit = hits[0].get("source") or {}
-        pid = str(hits[0].get("id") or "").strip()
-        return [{
-            "id": pid,
-            "name": f"{first_hit.get('firstName', '')} {first_hit.get('lastName', '')}".strip(),
-            "location": ((first_hit.get("location") or {}).get("display") or "").strip(),
-            "age": first_hit.get("age"),
-        }]
-
-    def score_candidate(c: Dict[str, Any]) -> int:
-        score = 0
-        c_loc = (c.get("location") or "").lower()
-        if city and city.lower() in c_loc:
-            score += 10
-        if state:
-            st_upper = state.upper()
-            st_full = STATE_ABBR_TO_NAME.get(st_upper, "").lower()
-            if st_upper in c_loc.upper().split() or (st_full and st_full in c_loc):
-                score += 5
-        # Strongly prefer active rated players over unrated/orphan duplicate profiles
-        if c.get("is_rated"):
-            score += 20
-        elif c.get("has_rating"):
-            score += 15
-        elif (c.get("progress") or 0) > 0:
-            score += 10
-        return score
-
-    candidates.sort(key=score_candidate, reverse=True)
-    return candidates
-
-
-def search_utr_player(
-    name: str,
-    city: Optional[str] = None,
-    state: Optional[str] = None,
-    timeout: int = 10,
-) -> Optional[Dict[str, Any]]:
     """Searches for the single best candidate matching a player's name and location."""
     cands = search_utr_candidates(name, city=city, state=state, timeout=timeout)
     return cands[0] if cands else None
@@ -183,11 +87,17 @@ def search_utr_candidates(
         "Referer": "https://app.utrsports.net/",
     }
 
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception:
+    data = None
+    for attempt in range(3):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                break
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.35 * (attempt + 1))
+    if not data:
         return []
 
     hits = data.get("hits") or []
@@ -244,6 +154,9 @@ def search_utr_candidates(
             st_full = STATE_ABBR_TO_NAME.get(st_upper, "").lower()
             if st_upper in c_loc.upper().split() or (st_full and st_full in c_loc):
                 score += 5
+        elif not city:
+            if any(st in c_loc for st in [", pa", "pa,", "pennsylvania", ", nj", "nj,", "new jersey", ", de", "delaware"]):
+                score += 3
         if c.get("is_rated"):
             score += 20
         elif c.get("has_rating"):
@@ -259,40 +172,70 @@ def search_utr_candidates(
 def fetch_player_utr_details(utr_id: str, timeout: int = 10) -> Dict[str, Any]:
     """
     Fetches exact two-decimal UTR ratings, status, reliability, and profile URL
-    from UTR Sports API v2.
+    from UTR Sports public profile API.
     """
     clean_id = str(utr_id).strip()
     if not clean_id:
         return {}
 
-    url = f"{UTR_PLAYER_V2_URL}{clean_id}"
+    url = UTR_PLAYER_PROFILE_URL.format(clean_id)
     headers = {
         "User-Agent": DEFAULT_USER_AGENT,
         "Accept": "application/json, text/plain, */*",
         "Referer": f"https://app.utrsports.net/profiles/{clean_id}",
     }
 
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception:
+    data = None
+    for attempt in range(3):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                break
+        except Exception:
+            if attempt < 2:
+                time.sleep(0.35 * (attempt + 1))
+    if not data:
         return {}
 
-    singles_disp = data.get("singlesUtrDisplay") or str(data.get("singlesUtr") or "")
-    doubles_disp = data.get("doublesUtrDisplay") or str(data.get("doublesUtr") or "")
-    singles_float = data.get("singlesUtr")
-    doubles_float = data.get("doublesUtr")
+    tm_rating = data.get("threeMonthRating")
+    tm_disp = (data.get("threeMonthRatingChangeDetails") or {}).get("ratingDisplay")
+    raw_singles = data.get("singlesUtr")
 
-    try:
-        singles_val = float(singles_disp) if singles_disp else (float(singles_float) if singles_float else None)
-    except (ValueError, TypeError):
-        singles_val = None
+    singles_val = None
+    if tm_rating is not None and float(tm_rating) > 0:
+        try:
+            singles_val = float(tm_rating)
+        except (ValueError, TypeError):
+            pass
+    elif raw_singles is not None and float(raw_singles) > 0:
+        try:
+            singles_val = float(raw_singles)
+        except (ValueError, TypeError):
+            pass
 
-    try:
-        doubles_val = float(doubles_disp) if doubles_disp else (float(doubles_float) if doubles_float else None)
-    except (ValueError, TypeError):
-        doubles_val = None
+    if tm_disp and "xx" not in str(tm_disp).lower() and tm_disp != "0.00":
+        singles_disp = str(tm_disp)
+    elif singles_val is not None and singles_val > 0:
+        singles_disp = f"{singles_val:.2f}"
+    else:
+        singles_disp = "Unrated"
+
+    raw_doubles = data.get("myUtrDoubles") or data.get("doublesUtr")
+    doubles_disp_raw = data.get("doublesUtrDisplay") or data.get("myUtrDoublesDisplay")
+    doubles_val = None
+    if raw_doubles is not None and float(raw_doubles) > 0:
+        try:
+            doubles_val = float(raw_doubles)
+        except (ValueError, TypeError):
+            pass
+
+    if doubles_disp_raw and "xx" not in str(doubles_disp_raw).lower() and doubles_disp_raw != "0.00":
+        doubles_disp = str(doubles_disp_raw)
+    elif doubles_val is not None and doubles_val > 0:
+        doubles_disp = f"{doubles_val:.2f}"
+    else:
+        doubles_disp = "Unrated"
 
     loc_obj = data.get("location") or {}
     loc_display = loc_obj.get("display") or ""
@@ -302,9 +245,9 @@ def fetch_player_utr_details(utr_id: str, timeout: int = 10) -> Dict[str, Any]:
     return {
         "utr_id": clean_id,
         "singles_utr": singles_val,
-        "singles_utr_display": singles_disp if singles_disp != "0.00" else "Unrated",
+        "singles_utr_display": singles_disp,
         "doubles_utr": doubles_val,
-        "doubles_utr_display": doubles_disp if doubles_disp != "0.00" else "Unrated",
+        "doubles_utr_display": doubles_disp,
         "singles_reliability": data.get("ratingProgressSingles"),
         "doubles_reliability": data.get("ratingProgressDoubles"),
         "profile_url": f"https://app.utrsports.net/profiles/{clean_id}",

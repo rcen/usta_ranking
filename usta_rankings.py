@@ -147,21 +147,27 @@ except ImportError:
                 pid = cand["id"]
                 if not pid:
                     continue
-                v2_url = f"https://app.utrsports.net/api/v2/player/{pid}"
-                req2 = urllib.request.Request(v2_url, headers=headers)
+                prof_url = f"https://api.utrsports.net/v1/player/{pid}/profile"
+                req2 = urllib.request.Request(prof_url, headers=headers)
                 with urllib.request.urlopen(req2, timeout=timeout) as r2:
                     d2 = json.loads(r2.read().decode("utf-8"))
-                s_disp = d2.get("singlesUtrDisplay") or str(d2.get("singlesUtr") or "")
-                d_disp = d2.get("doublesUtrDisplay") or str(d2.get("doublesUtr") or "")
-                s_val = float(s_disp) if s_disp and s_disp != "0.00" else None
-                d_val = float(d_disp) if d_disp and d_disp != "0.00" else None
+                tm = d2.get("threeMonthRating")
+                tm_disp = (d2.get("threeMonthRatingChangeDetails") or {}).get("ratingDisplay")
+                raw_s = d2.get("singlesUtr")
+                s_val = float(tm) if (tm is not None and float(tm) > 0) else (float(raw_s) if (raw_s is not None and float(raw_s) > 0) else None)
+                s_disp = str(tm_disp) if (tm_disp and "xx" not in str(tm_disp).lower() and tm_disp != "0.00") else (f"{s_val:.2f}" if s_val else "Unrated")
+
+                raw_d = d2.get("myUtrDoubles") or d2.get("doublesUtr")
+                d_disp_raw = d2.get("doublesUtrDisplay") or d2.get("myUtrDoublesDisplay")
+                d_val = float(raw_d) if (raw_d is not None and float(raw_d) > 0) else None
+                d_disp = str(d_disp_raw) if (d_disp_raw and "xx" not in str(d_disp_raw).lower() and d_disp_raw != "0.00") else (f"{d_val:.2f}" if d_val else "Unrated")
 
                 res = {
                     "utr_id": pid,
                     "singles_utr": s_val,
-                    "singles_utr_display": s_disp if s_val is not None else "Unrated",
+                    "singles_utr_display": s_disp,
                     "doubles_utr": d_val,
-                    "doubles_utr_display": d_disp if d_val is not None else "Unrated",
+                    "doubles_utr_display": d_disp,
                     "singles_reliability": d2.get("ratingProgressSingles"),
                     "doubles_reliability": d2.get("ratingProgressDoubles"),
                     "profile_url": f"https://app.utrsports.net/profiles/{pid}",
@@ -184,6 +190,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 CLUBSPARK_GRAPHQL_URL = "https://prd-usta-kube-tournaments.clubspark.pro/graphql"
 USTA_RANKINGS_API_URL = "https://www.usta.com/usta/api?type=playerRankings"
+USTA_PUBLIC_SEARCH_URL = "https://services.usta.com/v1/dataexchange/profile/search/public"
 USTA_API_HMAC_SECRET = b"89Wd0xPoep"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -519,6 +526,20 @@ def enrich_fcfs_players(tournament: Dict[str, Any], players: List[Dict[str, Any]
         fcfs_by_event_and_uaid[eid] = uaid_map
         fcfs_by_event_and_name[eid] = name_map
 
+    fcfs_event_meta: Dict[str, Dict[str, Any]] = {}
+    for ev in tournament.get("events") or []:
+        fmt = ev.get("formatConfiguration") or {}
+        if fmt.get("selectionProcess") == "FIRST_COME_FIRST_SERVED" and ev.get("id"):
+            raw_regs = ev.get("registrations") or []
+            active_cnt = sum(
+                1 for r in raw_regs
+                if isinstance(r, dict) and (r.get("status") or "REGISTERED") == "REGISTERED"
+            )
+            fcfs_event_meta[ev["id"]] = {
+                "active_count": active_cnt,
+                "entries_limit": fmt.get("entriesLimit"),
+            }
+
     enriched = []
     for p in players:
         p_copy = dict(p)
@@ -534,6 +555,29 @@ def enrich_fcfs_players(tournament: Dict[str, Any], players: List[Dict[str, Any]
                     matched_info = fcfs_by_event_and_uaid[eid][uid]
                 elif pname and pname in fcfs_by_event_and_name[eid]:
                     matched_info = fcfs_by_event_and_name[eid][pname]
+                elif p_copy.get("is_what_if") and eid in fcfs_event_meta:
+                    meta = fcfs_event_meta[eid]
+                    hyp_order = meta["active_count"] + 1
+                    lim = meta["entries_limit"]
+                    if lim:
+                        hyp_sel = hyp_order <= lim
+                        hyp_alt = None if hyp_sel else (hyp_order - lim)
+                        hyp_lbl = f"What-If: In (#{hyp_order}/{lim})" if hyp_sel else f"What-If: Alt #{hyp_alt} (#{hyp_order}/{lim})"
+                    else:
+                        hyp_sel = True
+                        hyp_alt = None
+                        hyp_lbl = f"What-If: #{hyp_order}"
+                    matched_info = {
+                        "order": hyp_order,
+                        "entries_limit": lim,
+                        "registration_date": "9999-12-31T23:59:59Z",
+                        "registration_display": "Not Registered",
+                        "selection_status": "WHAT_IF",
+                        "selection_index": None,
+                        "is_selected": hyp_sel,
+                        "alternate_number": hyp_alt,
+                        "status_label": hyp_lbl,
+                    }
                 if matched_info:
                     by_event[eid] = matched_info
 
@@ -661,6 +705,246 @@ def fetch_player_rankings(uaid: str, timeout: int = 12) -> List[Dict[str, Any]]:
         return []
 
 
+def lookup_usta_profile(query_or_uaid: str, timeout: int = 10) -> List[Dict[str, Any]]:
+    """
+    Searches USTA's public profile directory by numeric UAID or player name.
+    Returns matching player profiles with name, uaid, city, state, section, and district.
+    """
+    clean = query_or_uaid.strip()
+    if not clean:
+        return []
+
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://www.usta.com",
+        "Referer": "https://www.usta.com/en/home/play/player-search.html",
+    }
+
+    if clean.isdigit():
+        payload: Dict[str, Any] = {"selection": {"uaid": clean}}
+    else:
+        if "," in clean:
+            last_part, first_part = [p.strip() for p in clean.split(",", 1)]
+            name_obj = {"fname": first_part, "lname": last_part} if first_part else {"lname": last_part}
+        else:
+            parts = clean.split()
+            if len(parts) > 1:
+                name_obj = {"fname": parts[0], "lname": " ".join(parts[1:])}
+            else:
+                name_obj = {"lname": parts[0]}
+        payload = {
+            "selection": {"name": name_obj},
+            "pagination": {"pageSize": 20, "currentPage": 1},
+        }
+
+    req = urllib.request.Request(
+        USTA_PUBLIC_SEARCH_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            items = data.get("data") or []
+            results = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                sec_name = item.get("section", {}).get("name") if isinstance(item.get("section"), dict) else ""
+                dist_name = item.get("district", {}).get("name") if isinstance(item.get("district"), dict) else ""
+                results.append({
+                    "name": (item.get("name") or "").strip(),
+                    "uaid": str(item.get("uaid") or "").strip(),
+                    "city": (item.get("city") or "").strip(),
+                    "state": (item.get("state") or "").strip(),
+                    "section": sec_name or "",
+                    "district": dist_name or "",
+                })
+            return results
+    except Exception:
+        return []
+
+
+def resolve_what_if_player(query_or_uaid: str, fetch_utr: bool = True) -> Optional[Dict[str, Any]]:
+    """
+    Resolves an unregistered ('What-If') player by name or USTA ID, fetching their
+    official USTA rankings, hometown, inferred gender, and optional UTR rating.
+    """
+    clean = query_or_uaid.strip()
+    if not clean:
+        return None
+
+    matches = lookup_usta_profile(clean)
+    selected: Optional[Dict[str, Any]] = None
+    rankings: List[Dict[str, Any]] = []
+
+    if matches:
+        if len(matches) == 1:
+            selected = matches[0]
+            rankings = fetch_player_rankings(selected["uaid"]) if selected.get("uaid") else []
+        else:
+            target_lower = clean.lower()
+
+            def _prelim_score(c: Dict[str, Any]) -> int:
+                sc = 0
+                if (c.get("name") or "").strip().lower() == target_lower:
+                    sc += 20
+                dist = (c.get("district") or "").lower()
+                sec = (c.get("section") or "").lower()
+                st = (c.get("state") or "").upper()
+                if "philadelphia" in dist:
+                    sc += 8
+                if "middle states" in sec or "eastern" in sec:
+                    sc += 5
+                if st in ("PA", "NJ", "DE", "NY"):
+                    sc += 3
+                return sc
+
+            candidates = sorted(matches, key=_prelim_score, reverse=True)
+            best_total = -1
+            for cand in candidates[:4]:
+                cid = cand.get("uaid") or ""
+                c_ranks = fetch_player_rankings(cid) if cid else []
+                total_sc = _prelim_score(cand)
+                if any((r.get("playerType") or "").upper() == "JUNIOR" for r in c_ranks):
+                    total_sc += 25
+                elif c_ranks:
+                    total_sc += 10
+                if total_sc > best_total:
+                    best_total = total_sc
+                    selected = cand
+                    rankings = c_ranks
+    elif clean.isdigit():
+        rankings = fetch_player_rankings(clean)
+        if rankings:
+            r0 = rankings[0]
+            selected = {
+                "name": f"Player {clean}",
+                "uaid": clean,
+                "city": "",
+                "state": r0.get("state") or "",
+                "section": r0.get("section") or "",
+                "district": r0.get("district") or "",
+            }
+
+    if not selected:
+        return None
+
+    # Infer gender from ranking records
+    f_count = sum(1 for r in rankings if (r.get("rankListGender") or "").upper() in ("F", "W", "G"))
+    m_count = sum(1 for r in rankings if (r.get("rankListGender") or "").upper() in ("M", "B"))
+    if f_count > m_count:
+        gender = "FEMALE"
+    elif m_count > 0:
+        gender = "MALE"
+    else:
+        gender = ""
+
+    pname = selected.get("name") or clean
+    city = selected.get("city") or ""
+    state = selected.get("state") or ""
+    utr_data = get_player_utr(pname, city=city, state=state) if fetch_utr else {}
+
+    if not gender and utr_data.get("gender"):
+        ug = str(utr_data.get("gender")).upper()
+        if ug.startswith("F"):
+            gender = "FEMALE"
+        elif ug.startswith("M"):
+            gender = "MALE"
+
+    return {
+        "name": pname,
+        "city": city,
+        "state": state,
+        "gender": gender,
+        "usta_id": selected.get("uaid") or "",
+        "event_ids": [],
+        "event_names": [],
+        "events": [],
+        "rankings": rankings,
+        "utr": utr_data,
+        "is_what_if": True,
+    }
+
+
+DEFAULT_WHAT_IF_PLAYER = "Noah Rao"
+
+
+def inject_what_if_players(
+    tournament: Dict[str, Any],
+    players: List[Dict[str, Any]],
+    what_if_players: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """
+    Associates unregistered ('What-If') players with compatible tournament division(s)
+    and appends them to the roster unless they are already registered.
+    """
+    if not what_if_players:
+        return players
+
+    existing_uaids = {
+        str(p.get("usta_id") or "").strip()
+        for p in players
+        if p.get("usta_id") and not p.get("is_what_if")
+    }
+    existing_names = {
+        " ".join(sorted(filter(None, re.split(r"[\s,]+", (p.get("name") or "").strip().lower()))))
+        for p in players
+        if p.get("name") and not p.get("is_what_if")
+    }
+
+    events_raw = (tournament or {}).get("events") or []
+    combined = list(players)
+
+    for wp in what_if_players:
+        if not wp:
+            continue
+        w_uid = str(wp.get("usta_id") or "").strip()
+        w_norm_name = " ".join(sorted(filter(None, re.split(r"[\s,]+", (wp.get("name") or "").strip().lower()))))
+
+        if (w_uid and w_uid in existing_uaids) or (w_norm_name and w_norm_name in existing_names):
+            print(f"ℹ️  '{wp.get('name')}' (ID: {w_uid or 'N/A'}) is already officially registered in this tournament.")
+            continue
+
+        p_copy = dict(wp)
+        p_copy["is_what_if"] = True
+        w_gender = (p_copy.get("gender") or "").upper()
+
+        compat_events = []
+        for ev in events_raw:
+            div = ev.get("division") or {}
+            ev_gen = (div.get("gender") or "").upper()
+            if w_gender == "MALE" and ("GIRL" in ev_gen or ev_gen == "FEMALE" or ev_gen == "WOMEN"):
+                continue
+            if w_gender == "FEMALE" and ("BOY" in ev_gen or ev_gen == "MALE" or ev_gen == "MEN"):
+                continue
+            compat_events.append(ev)
+
+        if not compat_events and events_raw:
+            compat_events = list(events_raw)
+
+        # Prefer SINGLES events when both singles and doubles exist
+        singles_events = [
+            ev for ev in compat_events
+            if ((ev.get("division") or {}).get("eventType") or "").upper() == "SINGLES"
+        ]
+        chosen_events = singles_events if singles_events else compat_events
+
+        p_copy["events"] = chosen_events
+        p_copy["event_ids"] = [ev.get("id") for ev in chosen_events if ev.get("id")]
+        p_copy["event_names"] = [
+            (ev.get("division") or {}).get("displayString")
+            for ev in chosen_events
+            if (ev.get("division") or {}).get("displayString")
+        ]
+        combined.append(p_copy)
+
+    return combined
+
+
 def fetch_tournament_roster_with_rankings(
     tournament_id: str,
     max_workers: int = 8,
@@ -773,6 +1057,7 @@ def process_player_rankings(
         p_copy["profile_url"] = (
             f"https://www.usta.com/en/home/play/player-search/profile.html#uaid={uaid}&tab=rankings" if uaid else None
         )
+        p_copy["is_what_if"] = bool(p.get("is_what_if"))
         p_copy["is_tracked"] = is_player_tracked(p_copy, tracked_players or set())
         processed.append(p_copy)
 
@@ -793,6 +1078,9 @@ def generate_html(
 
     processed = process_player_rankings(players, target_list, tracked_players=tracked_players)
     total_players = len(processed)
+    what_if_count = sum(1 for p in processed if p.get("is_what_if"))
+    has_what_if = what_if_count > 0
+    reg_players_count = total_players - what_if_count
     ranked = [p for p in processed if p["has_target_rank"]]
     best_rank = min((p["national_rank"] for p in ranked if p["national_rank"]), default="N/A")
     tracked_count = sum(1 for p in processed if p.get("is_tracked"))
@@ -810,9 +1098,12 @@ def generate_html(
         eid = ev.get("id")
         edisp = (ev.get("division") or {}).get("displayString") or f"Event {eid[:8]}"
         ev_target = get_event_target_list(ev)
-        p_count = sum(1 for p in processed if eid in p.get("event_ids", []))
+        ev_reg_count = sum(1 for p in processed if eid in p.get("event_ids", []) and not p.get("is_what_if"))
+        ev_wi_count = sum(1 for p in processed if eid in p.get("event_ids", []) and p.get("is_what_if"))
+        p_count = ev_reg_count + ev_wi_count
         fmt = ev.get("formatConfiguration") or {}
-        ev_is_fcfs = fmt.get("selectionProcess") == "FIRST_COME_FIRST_SERVED"
+        sel_proc = fmt.get("selectionProcess") or ""
+        ev_is_fcfs = sel_proc == "FIRST_COME_FIRST_SERVED"
         ev_limit = fmt.get("entriesLimit")
         if ev_is_fcfs and ev_limit:
             fcfs_limits.append(ev_limit)
@@ -821,6 +1112,9 @@ def generate_html(
             "name": edisp,
             "targetList": ev_target,
             "playerCount": p_count,
+            "regCount": ev_reg_count,
+            "whatIfCount": ev_wi_count,
+            "selectionProcess": sel_proc,
             "isFcfs": ev_is_fcfs,
             "entriesLimit": ev_limit,
         })
@@ -836,6 +1130,7 @@ def generate_html(
     client_json = json.dumps({
         "tournament": tournament_clean,
         "isFcfs": is_fcfs,
+        "hasWhatIf": has_what_if,
         "targetList": target_list,
         "events": event_list,
         "players": processed
@@ -847,6 +1142,10 @@ def generate_html(
         f' <span class="badge badge-fcfs-header" title="Selection Process: First Come, First Served">⚡ First Come, First Served{fcfs_cap_str}</span>'
         if is_fcfs else ""
     )
+    what_if_header_badge = (
+        f' <span class="badge badge-whatif-header" title="Includes hypothetical unregistered player(s)">🔮 +{what_if_count} What-If Simulated</span>'
+        if has_what_if else ""
+    )
     fcfs_stat_card = (
         f'<div class="stat" id="statFcfsBox"><div class="stat-lbl">FCFS Selection</div>'
         f'<div class="stat-val" id="statFcfs" style="color: #16a34a;">{fcfs_in_count} In / {fcfs_alt_count} Alt</div></div>'
@@ -857,10 +1156,22 @@ def generate_html(
         f'<option value="fcfs_alt" id="optFcfsAlt">⏳ FCFS Alternates ({fcfs_alt_count})</option>'
         if is_fcfs else ""
     )
+    what_if_filter_option = (
+        f'<option value="what_if" id="optWhatIf">🔮 What-If Only ({what_if_count})</option>'
+        if has_what_if else ""
+    )
+    what_if_toggle_btn = (
+        f'<button type="button" id="btnToggleWhatIf" class="btn-whatif active" onclick="toggleWhatIf()">🔮 What-If Included ({what_if_count})</button>'
+        if has_what_if else ""
+    )
     fcfs_table_headers = (
         '<th id="thFcfsStatus" onclick="sortT(\'fcfs_order\', this)">FCFS Status</th>'
         '<th id="thFcfsDate" onclick="sortT(\'fcfs_date\', this)">Registered (UTC)</th>'
         if is_fcfs else ""
+    )
+    init_total_html = (
+        f'{reg_players_count} <span style="font-size:0.95rem;font-weight:600;color:#7c3aed;">(+{what_if_count} What-If)</span>'
+        if has_what_if else str(total_players)
     )
 
     return f"""<!DOCTYPE html>
@@ -880,8 +1191,10 @@ def generate_html(
         .badge {{ display: inline-flex; padding: 3px 8px; border-radius: 9999px; font-size: 0.75rem; font-weight: 600; text-transform: uppercase; }}
         .badge-court {{ background: rgba(34,197,94,0.2); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }}
         .badge-fcfs-header {{ background: rgba(250,204,21,0.18); color: #fde047; border: 1px solid rgba(250,204,21,0.45); margin-left: 6px; }}
+        .badge-whatif-header {{ background: rgba(192,132,252,0.22); color: #e9d5ff; border: 1px solid rgba(192,132,252,0.5); margin-left: 6px; }}
         .badge-fcfs-in {{ background: #dcfce7; color: #15803d; border: 1px solid #86efac; font-weight: 700; text-transform: none; }}
         .badge-fcfs-alt {{ background: #fef3c7; color: #b45309; border: 1px solid #fde68a; font-weight: 700; text-transform: none; }}
+        .badge-what-if {{ background: #f3e8ff; color: #7e22ce; border: 1px solid #d8b4fe; font-weight: 700; text-transform: none; margin-left: 6px; }}
         .badge-section {{ background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }}
         .badge-unranked {{ background: #f1f5f9; color: #64748b; }}
         .badge-utr {{ background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; font-weight: 700; }}
@@ -892,6 +1205,12 @@ def generate_html(
         tr.row-tracked td:first-child {{ border-left: 2.5px solid #d97706 !important; }}
         tr.row-tracked td:last-child {{ border-right: 2.5px solid #d97706 !important; }}
         tr.row-tracked:hover td {{ background-color: rgba(254, 243, 199, 0.5) !important; }}
+        tr.row-what-if {{ background-color: rgba(243, 232, 255, 0.45) !important; }}
+        tr.row-what-if td {{ border-top: 2px dashed #7c3aed !important; border-bottom: 2px dashed #7c3aed !important; }}
+        tr.row-what-if td:first-child {{ border-left: 3.5px solid #7c3aed !important; }}
+        tr.row-what-if td:last-child {{ border-right: 2px dashed #7c3aed !important; }}
+        tr.row-what-if:hover td {{ background-color: rgba(243, 232, 255, 0.72) !important; }}
+        .what-if-banner {{ background: linear-gradient(135deg, #faf5ff 0%, #f3e8ff 100%); border: 1.5px solid #c084fc; border-left: 5px solid #7c3aed; border-radius: 10px; padding: 14px 18px; margin-bottom: 18px; color: #3b0764; font-size: 0.92rem; line-height: 1.6; }}
         .banner {{ margin-top: 14px; background: rgba(255,255,255,0.08); border-left: 4px solid #38bdf8; padding: 10px 14px; border-radius: 6px; font-size: 0.95rem; }}
         .tabs-container {{ margin-bottom: 18px; overflow-x: auto; }}
         .tabs {{ display: flex; gap: 8px; flex-wrap: wrap; }}
@@ -909,6 +1228,10 @@ def generate_html(
         .controls select, .controls button {{ padding: 8px 14px; border: 1px solid var(--border); border-radius: 6px; background: white; cursor: pointer; font-weight: 500; font-size: 0.9rem; }}
         .controls button {{ background: var(--primary); color: white; border: none; }}
         .controls button:hover {{ background: var(--primary-dark); }}
+        .controls button.btn-whatif {{ background: #faf5ff; color: #6b21a8; border: 1.5px solid #c084fc; font-weight: 600; }}
+        .controls button.btn-whatif:hover {{ background: #f3e8ff; }}
+        .controls button.btn-whatif.active {{ background: #7c3aed; color: white; border: 1.5px solid #6d28d9; }}
+        .controls button.btn-whatif.active:hover {{ background: #6d28d9; }}
         .table-box {{ background: var(--card); border-radius: 10px; border: 1px solid var(--border); overflow-x: auto; }}
         table {{ width: 100%; border-collapse: collapse; text-align: left; }}
         th {{ background: #f1f5f9; color: var(--muted); font-size: 0.75rem; font-weight: 700; text-transform: uppercase; padding: 12px 14px; border-bottom: 2px solid var(--border); cursor: pointer; user-select: none; }}
@@ -929,7 +1252,7 @@ def generate_html(
 <body>
     <div class="container">
         <header>
-            <span class="badge badge-court">USTA Standings</span>{fcfs_header_badge}
+            <span class="badge badge-court">USTA Standings</span>{fcfs_header_badge}{what_if_header_badge}
             <h1>{t_name}</h1>
             <div class="sub">
                 <span>📍 {t_org}</span>
@@ -946,8 +1269,10 @@ def generate_html(
             <div class="tabs" id="tabsBox"></div>
         </div>
 
+        <div id="whatIfBanner" class="what-if-banner" style="display:none;"></div>
+
         <div class="grid">
-            <div class="stat"><div class="stat-lbl">Total Players</div><div class="stat-val" id="statTotal">{total_players}</div></div>
+            <div class="stat"><div class="stat-lbl">Total Players</div><div class="stat-val" id="statTotal">{init_total_html}</div></div>
             <div class="stat"><div class="stat-lbl">Ranked Players</div><div class="stat-val" id="statRanked" style="color: var(--primary);">{len(ranked)}</div></div>
             <div class="stat"><div class="stat-lbl">Top National Rank</div><div class="stat-val" id="statBestRank" style="color: #16a34a;">#{best_rank}</div></div>
             <div class="stat"><div class="stat-lbl">Unranked</div><div class="stat-val" id="statUnranked" style="color: var(--muted);">{total_players - len(ranked)}</div></div>
@@ -962,8 +1287,10 @@ def generate_html(
                 <option value="ranked" id="optRanked">Ranked Only ({len(ranked)})</option>
                 <option value="unranked" id="optUnranked">Unranked Only ({total_players - len(ranked)})</option>
                 {fcfs_filter_options}
+                {what_if_filter_option}
                 {f'<option value="tracked" id="optTracked">⭐ Tracked Only ({tracked_count})</option>' if tracked_count > 0 else ''}
             </select>
+            {what_if_toggle_btn}
             <button onclick="exportCSV()">Export CSV</button>
         </div>
 
@@ -1003,6 +1330,23 @@ def generate_html(
         const data = {client_json};
         let activeEventId = 'all';
         let sortCol = 'national_rank', sortAsc = true;
+        let includeWhatIf = true;
+
+        function toggleWhatIf() {{
+            includeWhatIf = !includeWhatIf;
+            const btn = document.getElementById('btnToggleWhatIf');
+            const wiCount = (data.players || []).filter(p => p.is_what_if).length;
+            if (btn) {{
+                btn.classList.toggle('active', includeWhatIf);
+                btn.innerText = includeWhatIf ? `🔮 What-If Included (${{wiCount}})` : `🔮 Show What-If (${{wiCount}})`;
+            }}
+            const sf = document.getElementById('statusFilter');
+            if (!includeWhatIf && sf && sf.value === 'what_if') {{
+                sf.value = 'all';
+            }}
+            renderTabs();
+            render();
+        }}
 
         function getPlayerEventRank(p, targetList) {{
             if (!targetList) return {{ hasRank: p.has_target_rank, rank: p.national_rank, secRank: p.section_rank, pts: p.points, wins: p.wins, losses: p.losses }};
@@ -1047,14 +1391,18 @@ def generate_html(
         function renderTabs() {{
             if (!data.events || data.events.length <= 1) return;
             const container = document.getElementById('tabsBox');
+            const totalReg = data.players.filter(p => !p.is_what_if).length;
+            const totalWi = data.players.filter(p => p.is_what_if).length;
+            const allBadge = (includeWhatIf && totalWi > 0) ? `${{totalReg}} + ${{totalWi}}` : `${{totalReg}}`;
             let html = `<button class="tab-btn ${{activeEventId === 'all' ? 'active' : ''}}" onclick="switchEvent('all')">
-                All Divisions <span class="tab-badge">${{data.players.length}}</span>
+                All Divisions <span class="tab-badge">${{allBadge}}</span>
             </button>`;
             for (const ev of data.events) {{
                 const isActive = activeEventId === ev.id;
                 const icon = ev.name.toLowerCase().includes('girl') ? '👧' : '👦';
+                const evBadge = (includeWhatIf && ev.whatIfCount > 0) ? `${{ev.regCount}} + ${{ev.whatIfCount}}` : `${{ev.regCount}}`;
                 html += `<button class="tab-btn ${{isActive ? 'active' : ''}}" onclick="switchEvent('${{ev.id}}')">
-                    ${{icon}} ${{ev.name}} <span class="tab-badge">${{ev.playerCount}}</span>
+                    ${{icon}} ${{ev.name}} <span class="tab-badge">${{evBadge}}</span>
                 </button>`;
             }}
             container.innerHTML = html;
@@ -1066,6 +1414,70 @@ def generate_html(
             render();
         }}
 
+        function renderWhatIfBanner() {{
+            const box = document.getElementById('whatIfBanner');
+            if (!box) return;
+            if (!data.hasWhatIf || !includeWhatIf) {{
+                box.style.display = 'none';
+                return;
+            }}
+            const wiPlayers = (data.players || []).filter(p => p.is_what_if);
+            if (!wiPlayers.length) {{
+                box.style.display = 'none';
+                return;
+            }}
+
+            const lines = [];
+            const eventsToCheck = activeEventId !== 'all'
+                ? (data.events || []).filter(e => e.id === activeEventId)
+                : (data.events && data.events.length ? data.events : [{{ id: null, name: 'Tournament Roster', targetList: data.targetList }}]);
+
+            for (const wp of wiPlayers) {{
+                for (const ev of eventsToCheck) {{
+                    if (ev.id && !(wp.event_ids || []).includes(ev.id)) continue;
+                    const pool = ev.id
+                        ? data.players.filter(p => (p.event_ids || []).includes(ev.id))
+                        : data.players;
+                    const tList = ev.targetList || wp.target_list || data.targetList;
+                    const rankedPool = pool.map(p => {{
+                        const r = getPlayerEventRank(p, tList);
+                        return {{ p, rank: r.rank ?? 999999, hasRank: r.hasRank, secRank: r.secRank, pts: r.pts }};
+                    }}).sort((a, b) => (a.rank - b.rank) || a.p.name.localeCompare(b.p.name));
+
+                    const idx = rankedPool.findIndex(item => item.p.usta_id ? item.p.usta_id === wp.usta_id : item.p.name === wp.name);
+                    if (idx === -1) continue;
+                    const pos = idx + 1;
+                    const entry = rankedPool[idx];
+                    const nRankStr = entry.hasRank ? `#${{entry.rank}}` : 'Unranked';
+                    const sRankStr = entry.secRank ? ` • Sec. Rank #${{entry.secRank}}` : '';
+                    const ptsStr = entry.pts !== null && entry.pts !== undefined ? ` • ${{entry.pts}} pts` : '';
+                    const utrStr = wp.utr_singles ? ` • UTR ${{wp.utr_singles_display}}` : '';
+
+                    let cutBadge = '';
+                    if (ev.selectionProcess === 'TOP_DOWN_BY_RANKING' && ev.entriesLimit) {{
+                        if (pos <= ev.entriesLimit) {{
+                            cutBadge = ` <span class="badge badge-fcfs-in" style="margin-left:6px;">✓ Projected In (#${{pos}} of ${{ev.entriesLimit}} draw spots)</span>`;
+                        }} else {{
+                            cutBadge = ` <span class="badge badge-fcfs-alt" style="margin-left:6px;">⏳ Projected Alt #${{pos - ev.entriesLimit}} (Draw Limit ${{ev.entriesLimit}})</span>`;
+                        }}
+                    }}
+
+                    lines.push(
+                        `<div>🔮 <strong>What-If Standing Projection:</strong> If <strong>${{wp.name}}</strong> registered for <strong>${{ev.name}}</strong>, ` +
+                        `their ranking position would be <strong>#${{pos}} of ${{rankedPool.length}}</strong> ` +
+                        `(Nat. Rank ${{nRankStr}}${{sRankStr}}${{ptsStr}}${{utrStr}})${{cutBadge}}</div>`
+                    );
+                }}
+            }}
+
+            if (!lines.length) {{
+                box.style.display = 'none';
+                return;
+            }}
+            box.innerHTML = lines.join('');
+            box.style.display = 'block';
+        }}
+
         function render() {{
             const search = document.getElementById('search').value.toLowerCase().trim();
             const status = document.getElementById('statusFilter').value;
@@ -1074,11 +1486,18 @@ def generate_html(
             const activeEvent = activeEventId !== 'all' ? data.events.find(e => e.id === activeEventId) : null;
             const activeTargetList = activeEvent ? activeEvent.targetList : (data.targetList || 'Multi-Division');
 
+            renderWhatIfBanner();
+
             // Update banner
             const bannerLbl = document.getElementById('targetLabel');
             if (bannerLbl) {{
                 if (activeEvent) {{
-                    const capSuffix = (activeEvent.isFcfs && activeEvent.entriesLimit) ? ` • FCFS Cap: ${{activeEvent.entriesLimit}}` : '';
+                    let capSuffix = '';
+                    if (activeEvent.isFcfs && activeEvent.entriesLimit) {{
+                        capSuffix = ` • FCFS Cap: ${{activeEvent.entriesLimit}}`;
+                    }} else if (activeEvent.selectionProcess === 'TOP_DOWN_BY_RANKING' && activeEvent.entriesLimit) {{
+                        capSuffix = ` • Top-Down Draw Limit: ${{activeEvent.entriesLimit}}`;
+                    }}
                     bannerLbl.innerText = `${{activeEvent.name}} — ${{activeTargetList}}${{capSuffix}}`;
                 }} else if (hasMultipleEvents) {{
                     bannerLbl.innerText = `All Divisions (Rankings evaluated by each player's division)`;
@@ -1087,10 +1506,13 @@ def generate_html(
                 }}
             }}
 
-            // Filter roster by event
+            // Filter roster by event and What-If toggle
             let eventPlayers = data.players;
+            if (!includeWhatIf) {{
+                eventPlayers = eventPlayers.filter(p => !p.is_what_if);
+            }}
             if (activeEventId !== 'all') {{
-                eventPlayers = data.players.filter(p => (p.event_ids || []).includes(activeEventId));
+                eventPlayers = eventPlayers.filter(p => (p.event_ids || []).includes(activeEventId));
             }}
 
             // Map each player with their active rank and FCFS status for this event view
@@ -1117,6 +1539,8 @@ def generate_html(
 
             // Update stats cards for current view
             const totalInEvent = evaluatedList.length;
+            const wiInEvent = evaluatedList.filter(p => p.is_what_if).length;
+            const regInEvent = totalInEvent - wiInEvent;
             const rankedInEvent = evaluatedList.filter(p => p.eval_has_rank);
             const validRanks = rankedInEvent.map(p => p.eval_national_rank).filter(r => r !== null && r !== undefined);
             const bestRankInEvent = validRanks.length ? Math.min(...validRanks) : 'N/A';
@@ -1125,7 +1549,9 @@ def generate_html(
             const fcfsInCount = evaluatedList.filter(p => p.eval_fcfs_selected === true).length;
             const fcfsAltCount = evaluatedList.filter(p => p.eval_fcfs_selected === false).length;
 
-            document.getElementById('statTotal').innerText = totalInEvent;
+            document.getElementById('statTotal').innerHTML = wiInEvent > 0
+                ? `${{regInEvent}} <span style="font-size:0.95rem;font-weight:600;color:#7c3aed;">(+${{wiInEvent}} What-If)</span>`
+                : `${{totalInEvent}}`;
             document.getElementById('statRanked').innerText = rankedInEvent.length;
             document.getElementById('statBestRank').innerText = bestRankInEvent !== 'N/A' ? '#' + bestRankInEvent : 'N/A';
             document.getElementById('statUnranked').innerText = unrankedInEvent;
@@ -1151,6 +1577,11 @@ def generate_html(
             if (optFcfsIn) optFcfsIn.innerText = `✅ FCFS In (${{fcfsInCount}})`;
             const optFcfsAlt = document.getElementById('optFcfsAlt');
             if (optFcfsAlt) optFcfsAlt.innerText = `⏳ FCFS Alternates (${{fcfsAltCount}})`;
+            const optWhatIf = document.getElementById('optWhatIf');
+            if (optWhatIf) {{
+                optWhatIf.style.display = includeWhatIf ? '' : 'none';
+                optWhatIf.innerText = `🔮 What-If Only (${{wiInEvent}})`;
+            }}
             const optTracked = document.getElementById('optTracked');
             if (optTracked) optTracked.innerText = `⭐ Tracked Only (${{trackedInEvent}})`;
 
@@ -1160,6 +1591,7 @@ def generate_html(
                 if (status === 'unranked' && p.eval_has_rank) return false;
                 if (status === 'fcfs_in' && p.eval_fcfs_selected !== true) return false;
                 if (status === 'fcfs_alt' && p.eval_fcfs_selected !== false) return false;
+                if (status === 'what_if' && !p.is_what_if) return false;
                 if (status === 'tracked' && !p.is_tracked) return false;
                 if (!search) return true;
                 return (p.name||'').toLowerCase().includes(search) || 
@@ -1238,14 +1670,16 @@ def generate_html(
                 const rCount = (p.rankings||[]).length;
                 const btn = rCount > 0 ? `<button class="btn-view" onclick="openM('${{p.usta_id}}')">All (${{rCount}})</button>` : '-';
                 const isTracked = p.is_tracked;
+                const isWhatIf = p.is_what_if;
                 const starIcon = isTracked ? '<span class="tracked-star" title="Tracked Player">&#11088;</span> ' : '';
-                const rowClass = isTracked ? 'class="row-tracked"' : '';
+                const whatIfBadge = isWhatIf ? ' <span class="badge badge-what-if" title="Hypothetical entry — player is not currently registered">🔮 What-If (Not Registered)</span>' : '';
+                const rowClass = isWhatIf ? 'class="row-what-if"' : (isTracked ? 'class="row-tracked"' : '');
 
                 const eventTd = hasMultipleEvents ? `<td><span class="badge badge-event">${{(p.event_names && p.event_names[0]) || '-'}}</span></td>` : '';
 
                 return `<tr ${{rowClass}}>
-                    <td style="color:var(--muted); font-weight:700;">${{idx + 1}}</td>
-                    <td>${{starIcon}}${{link}}</td>
+                    <td style="color:${{isWhatIf ? '#7c3aed' : 'var(--muted)'}}; font-weight:700;">${{idx + 1}}</td>
+                    <td>${{starIcon}}${{link}}${{whatIfBadge}}</td>
                     ${{fcfsCells}}
                     <td>${{utrCell}}</td>
                     <td>${{nRank}}</td>
@@ -1297,8 +1731,11 @@ def generate_html(
             const status = document.getElementById('statusFilter').value;
             const activeEvent = activeEventId !== 'all' ? data.events.find(e => e.id === activeEventId) : null;
             let eventPlayers = data.players;
+            if (!includeWhatIf) {{
+                eventPlayers = eventPlayers.filter(p => !p.is_what_if);
+            }}
             if (activeEventId !== 'all') {{
-                eventPlayers = data.players.filter(p => (p.event_ids || []).includes(activeEventId));
+                eventPlayers = eventPlayers.filter(p => (p.event_ids || []).includes(activeEventId));
             }}
             const activeTargetList = activeEvent ? activeEvent.targetList : (data.targetList || 'Multi-Division');
             const evaluatedList = eventPlayers.map(p => {{
@@ -1322,12 +1759,16 @@ def generate_html(
                 if (status === 'unranked' && p.eval_has_rank) return false;
                 if (status === 'fcfs_in' && p.eval_fcfs_selected !== true) return false;
                 if (status === 'fcfs_alt' && p.eval_fcfs_selected !== false) return false;
+                if (status === 'what_if' && !p.is_what_if) return false;
                 if (status === 'tracked' && !p.is_tracked) return false;
                 if (!search) return true;
                 return (p.name||'').toLowerCase().includes(search) || (p.city||'').toLowerCase().includes(search);
             }});
             const rows = list.map((p, i) => {{
                 const base = [i+1, `"${{p.name}}"`];
+                if (data.hasWhatIf) {{
+                    base.push(p.is_what_if ? 'WHAT-IF' : 'REGISTERED');
+                }}
                 if (data.isFcfs) {{
                     base.push(p.eval_fcfs_order || '', `"${{p.eval_fcfs_label || ''}}"`, `"${{p.eval_fcfs_date || ''}}"`);
                 }}
@@ -1344,8 +1785,9 @@ def generate_html(
                 );
                 return base;
             }});
+            const wiHeader = data.hasWhatIf ? "Entry Type," : "";
             const fcfsHeaders = data.isFcfs ? "FCFS Order,FCFS Status,Registered At (UTC)," : "";
-            const csv = `Position,Name,${{fcfsHeaders}}UTR Singles,UTR Doubles,National Rank,Section Rank,Points,City,Event,USTA ID,Tracked\\n` + rows.map(r => r.join(',')).join('\\n');
+            const csv = `Position,Name,${{wiHeader}}${{fcfsHeaders}}UTR Singles,UTR Doubles,National Rank,Section Rank,Points,City,Event,USTA ID,Tracked\\n` + rows.map(r => r.join(',')).join('\\n');
             const a = document.createElement('a');
             a.href = 'data:text/csv;charset=utf-8,' + encodeURI(csv);
             a.download = `${{activeEventId !== 'all' ? 'usta_standings_' + activeEventId : 'usta_standings'}}.csv`;
@@ -1405,6 +1847,19 @@ def main():
         default=None,
         help="Path to config file of tracked player names or USTA IDs (default: tracked_players.txt if present)",
     )
+    parser.add_argument(
+        "--what-if",
+        "-w",
+        action="append",
+        default=[],
+        metavar="PLAYER",
+        help=f"Simulate unregistered player(s) by name or USTA ID to see where they would rank (repeatable; default: '{DEFAULT_WHAT_IF_PLAYER}' if not registered)",
+    )
+    parser.add_argument(
+        "--no-default-what-if",
+        action="store_true",
+        help=f"Do not automatically simulate '{DEFAULT_WHAT_IF_PLAYER}' when he is not registered",
+    )
 
     args = parser.parse_args()
 
@@ -1453,6 +1908,27 @@ def main():
         div_names = ", ".join(((e.get("division") or {}).get("displayString") or "") for e in matched_events)
         print(f"🎯 Filtered to division '{args.division}' ({div_names}) -> {len(players)} players")
 
+    # What-If is on by default for Noah (skipped automatically if he is already registered)
+    what_if_queries = args.what_if or ([] if args.no_default_what_if else [DEFAULT_WHAT_IF_PLAYER])
+
+    # Resolve & inject What-If players if requested
+    if what_if_queries:
+        resolved_wi = []
+        for w_query in what_if_queries:
+            w_clean = w_query.strip()
+            if not w_clean:
+                continue
+            print(f"🔮 Resolving What-If player: '{w_clean}'...")
+            wp = resolve_what_if_player(w_clean, fetch_utr=not args.no_utr)
+            if not wp:
+                print(f"⚠️  Could not find USTA profile for What-If player '{w_clean}'.", file=sys.stderr)
+            else:
+                loc_str = f" ({wp['city']}, {wp['state']})" if (wp.get("city") or wp.get("state")) else ""
+                print(f"   Found: {wp['name']} [ID: {wp['usta_id']}]{loc_str}")
+                resolved_wi.append(wp)
+        if resolved_wi:
+            players = inject_what_if_players(t_details, players, resolved_wi)
+
     # Resolve target list
     if args.list_name:
         target_list = resolve_target_list(args.list_name, t_name)
@@ -1467,7 +1943,10 @@ def main():
     if is_fcfs:
         players = enrich_fcfs_players(t_details, players)
 
-    print(f"✅ Loaded '{t_name}' with {len(players)} players.")
+    reg_count = sum(1 for p in players if not p.get("is_what_if"))
+    wi_count = sum(1 for p in players if p.get("is_what_if"))
+    count_summary = f"{reg_count} registered + {wi_count} What-If" if wi_count else f"{len(players)}"
+    print(f"✅ Loaded '{t_name}' with {count_summary} players.")
     if is_fcfs:
         limits = [
             (ev.get("formatConfiguration") or {}).get("entriesLimit")
@@ -1501,31 +1980,78 @@ def main():
             ename = (ev.get("division") or {}).get("displayString") or f"Event {eid[:8]}"
             ev_target = get_event_target_list(ev)
             ev_players = [p for p in players if eid in p.get("event_ids", [])]
+            ev_reg = sum(1 for p in ev_players if not p.get("is_what_if"))
+            ev_wi = sum(1 for p in ev_players if p.get("is_what_if"))
             ev_proc = process_player_rankings(ev_players, ev_target, tracked_players=tracked_set)
             ev_ranked = [p for p in ev_proc if p["has_target_rank"]]
-            print(f"\n  📁 {ename} ({len(ev_ranked)} ranked / {len(ev_players)} players) — {ev_target}:")
+            cnt_lbl = f"{ev_reg} registered + {ev_wi} What-If" if ev_wi else f"{len(ev_players)} players"
+            print(f"\n  📁 {ename} ({len(ev_ranked)} ranked / {cnt_lbl}) — {ev_target}:")
             if not ev_ranked:
                 print("     (No ranked players found in this list)")
-            for idx, p in enumerate(ev_ranked[:5], 1):
-                star = "⭐ " if p.get("is_tracked") else "   "
+            for idx, p in enumerate(ev_ranked[:max(5, len(ev_ranked) if ev_wi else 5)], 1):
+                if idx > 5 and not p.get("is_what_if"):
+                    continue
+                marker = "🔮 " if p.get("is_what_if") else ("⭐ " if p.get("is_tracked") else "   ")
+                wi_tag = " [WHAT-IF]" if p.get("is_what_if") else ""
+                name_disp = f"{p['name']}{wi_tag}"
                 utr_str = f"UTR: {p['utr_singles_display']}" if p.get("utr_singles") else "UTR: -"
                 fcfs_ev = (p.get("fcfs_by_event") or {}).get(eid)
                 fcfs_col = f" | FCFS: {fcfs_ev['status_label']:<15}" if (is_fcfs and fcfs_ev) else ""
-                print(f"    {star}{idx}. {p['name']:<20} | Nat. Rank: #{p['national_rank']:<5} | {utr_str:<10} | Pts: {p['points'] or 0:<4}{fcfs_col}")
+                print(f"    {marker}{idx}. {name_disp:<28} | Nat. Rank: #{p['national_rank']:<5} | {utr_str:<10} | Pts: {p['points'] or 0:<4}{fcfs_col}")
         print()
     else:
-        print(f"\n🏆 Top 5 Players:")
-        for idx, p in enumerate(ranked[:5], 1):
-            star = "⭐ " if p.get("is_tracked") else "   "
+        print(f"\n🏆 Top Players:")
+        for idx, p in enumerate(ranked, 1):
+            if idx > 5 and not p.get("is_what_if"):
+                continue
+            marker = "🔮 " if p.get("is_what_if") else ("⭐ " if p.get("is_tracked") else "   ")
+            wi_tag = " [WHAT-IF]" if p.get("is_what_if") else ""
+            name_disp = f"{p['name']}{wi_tag}"
             utr_str = f"UTR: {p['utr_singles_display']}" if p.get("utr_singles") else "UTR: -"
             fcfs_col = f" | FCFS: {p.get('fcfs_status_label', '-'):<15}" if is_fcfs else ""
-            print(f"  {star}{idx}. {p['name']:<22} | Nat. Rank: #{p['national_rank']:<5} | {utr_str:<10} | Pts: {p['points'] or 0:<4}{fcfs_col}")
-        print(f"Total: {len(ranked)} ranked / {len(players)} players.\n")
+            print(f"  {marker}{idx}. {name_disp:<28} | Nat. Rank: #{p['national_rank']:<5} | {utr_str:<10} | Pts: {p['points'] or 0:<4}{fcfs_col}")
+        print(f"Total: {len(ranked)} ranked / {count_summary} players.\n")
 
-    # If tracked players found in tournament, display them specifically
-    tracked_matches = [p for p in processed if p.get("is_tracked")]
+    # Print What-If Standing Projection summary if any What-If players are present
+    what_if_matches = [p for p in processed if p.get("is_what_if")]
+    if what_if_matches:
+        print(f"🔮 What-If Standing Projection ({len(what_if_matches)}):")
+        for wp in what_if_matches:
+            wp_events = [ev for ev in events_raw if ev.get("id") in (wp.get("event_ids") or [])]
+            if wp_events:
+                for ev in wp_events:
+                    eid = ev.get("id")
+                    ename = (ev.get("division") or {}).get("displayString") or ""
+                    ev_target = get_event_target_list(ev)
+                    ev_pool = process_player_rankings(
+                        [p for p in players if eid in p.get("event_ids", [])],
+                        ev_target,
+                        tracked_players=tracked_set,
+                    )
+                    pos = next((i + 1 for i, x in enumerate(ev_pool) if x.get("usta_id") == wp.get("usta_id") and x.get("name") == wp.get("name")), None)
+                    wp_ev = ev_pool[pos - 1] if pos else wp
+                    n_rank = f"#{wp_ev['national_rank']}" if wp_ev.get("national_rank") else "Unranked"
+                    utr_str = f"UTR: {wp_ev['utr_singles_display']}" if wp_ev.get("utr_singles") else "UTR: -"
+                    pts_str = f"{wp_ev['points']} pts" if wp_ev.get("points") is not None else "- pts"
+                    fmt = ev.get("formatConfiguration") or {}
+                    lim = fmt.get("entriesLimit")
+                    sel_proc = fmt.get("selectionProcess") or ""
+                    cut_str = ""
+                    if sel_proc == "TOP_DOWN_BY_RANKING" and lim and pos:
+                        cut_str = f" | Cut: Projected In (#{pos}/{lim})" if pos <= lim else f" | Cut: Projected Alt #{pos - lim} (#{pos}/{lim})"
+                    print(f"   🔮 {wp['name']} in [{ename}] -> Position #{pos} of {len(ev_pool)} | Nat. Rank: {n_rank} | {utr_str} | {pts_str}{cut_str}")
+            else:
+                pos = next((i + 1 for i, x in enumerate(processed) if x.get("usta_id") == wp.get("usta_id") and x.get("name") == wp.get("name")), None)
+                n_rank = f"#{wp['national_rank']}" if wp.get("national_rank") else "Unranked"
+                utr_str = f"UTR: {wp['utr_singles_display']}" if wp.get("utr_singles") else "UTR: -"
+                pts_str = f"{wp['points']} pts" if wp.get("points") is not None else "- pts"
+                print(f"   🔮 {wp['name']} -> Position #{pos} of {len(processed)} | Nat. Rank: {n_rank} | {utr_str} | {pts_str}")
+        print()
+
+    # If officially registered tracked players found in tournament, display them specifically
+    tracked_matches = [p for p in processed if p.get("is_tracked") and not p.get("is_what_if")]
     if tracked_matches:
-        print(f"⭐ Tracked Players in this Tournament ({len(tracked_matches)}):")
+        print(f"⭐ Tracked Players Registered in this Tournament ({len(tracked_matches)}):")
         for p in tracked_matches:
             ev_str = f" [{p['event_names'][0]}]" if p.get("event_names") else ""
             n_rank = f"#{p['national_rank']}" if p.get("national_rank") else "Unranked"

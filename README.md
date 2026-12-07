@@ -110,6 +110,8 @@ python usta_rankings.py 26-17452 --no-utr
 | `--list-name`, `-l` | Target ranking list name or shortcut (`14`, `B14`, `G14`, etc.) | Auto-detected per division or from title |
 | `--output`, `-o` | Custom output HTML filename | `usta_rankings_<id>.html` |
 | `--tracked`, `-t` | Path to text config file of tracked players | `tracked_players.txt` (if present) |
+| `--what-if`, `-w` | Simulate unregistered player(s) by name or USTA ID to see where they would rank (repeatable) | `'Noah Rao'` (if not registered) |
+| `--no-default-what-if` | Disable automatic What-If simulation of `'Noah Rao'` when not registered | `False` |
 | `--no-browser` | Generate HTML file without auto-opening in browser | `False` |
 | `--no-utr` | Skip fetching UTR scores for players | `False` |
 
