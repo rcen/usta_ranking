@@ -1,4 +1,5 @@
 __pycache__/
+.pytest_cache/
 *.py[cod]
 *$py.class
 *.html
@@ -6,7 +7,7 @@ app.py
 generator.py
 main.py
 usta_api.py
-tests/
+tests/test_usta_api.py
 .vscode/
 .idea/
 tracked_players.txt
