@@ -21,6 +21,7 @@ from usta_rankings import (
     format_fcfs_timestamp,
     generate_html,
     get_event_target_list,
+    get_official_tournament_url,
     inject_what_if_players,
     is_fcfs_tournament,
     is_player_tracked,
@@ -232,6 +233,23 @@ class TestUSTARankingsRegression(unittest.TestCase):
         self.assertIn("tabsContainer", html)
         self.assertIn("switchEvent", html)
         self.assertIn("exportCSV", html)
+
+    def test_official_tournament_url_link_in_html(self):
+        user_url = "https://playtennis.usta.com/Competitions/sawmillclub/Tournaments/players/48CC5C37-78EA-4E81-9DD7-093C3E1035FE"
+        mock_t = {
+            "id": "48CC5C37-78EA-4E81-9DD7-093C3E1035FE",
+            "name": "L4 Open Boys 12u Singles and Doubles",
+            "organisation": {"name": "Saw Mill Club", "urlSegment": "sawmillclub"},
+            "events": [],
+        }
+        # 1. Exact URL preserved when provided
+        self.assertEqual(get_official_tournament_url(mock_t, source_url=user_url), user_url)
+        html_with_url = generate_html(mock_t, [], target_list=DEFAULT_TARGET_LIST, source_url=user_url)
+        self.assertIn(f'href="{user_url}"', html_with_url)
+        self.assertIn("Official USTA Page", html_with_url)
+
+        # 2. Constructed automatically from urlSegment + UUID when only UUID/code was given
+        self.assertEqual(get_official_tournament_url(mock_t, source_url=None), user_url)
 
     # --- 8. Draws URL & What-If Simulation ---
     def test_extract_tournament_id_from_draws_url(self):

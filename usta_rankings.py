@@ -12,6 +12,7 @@ Usage:
 import os
 import sys
 import re
+import html as html_lib
 import json
 import urllib.request
 import urllib.error
@@ -377,6 +378,7 @@ def fetch_tournament_details(tournament_id: str, timeout: int = 15) -> Dict[str,
         organisation {
           id
           name
+          urlSegment
         }
         events {
           id
@@ -429,6 +431,26 @@ def fetch_tournament_details(tournament_id: str, timeout: int = 15) -> Dict[str,
             return data.get("data", {}).get("publishedTournament") or {}
     except Exception as exc:
         return {"id": tournament_id, "name": f"Tournament {tournament_id}", "error": str(exc)}
+
+
+def get_official_tournament_url(tournament: Dict[str, Any], source_url: Optional[str] = None) -> str:
+    """
+    Returns the official USTA tournament URL: prefers the exact URL passed by the user,
+    otherwise builds the official playtennis.usta.com URL from organisation.urlSegment and tournament UUID.
+    """
+    raw_src = (source_url or (tournament or {}).get("source_url") or "").strip()
+    if raw_src.lower().startswith(("http://", "https://")):
+        return raw_src
+
+    t_id = ((tournament or {}).get("id") or "").strip()
+    if not t_id:
+        return ""
+
+    org = (tournament or {}).get("organisation") or {}
+    slug = (org.get("urlSegment") or "").strip().strip("/")
+    if slug:
+        return f"https://playtennis.usta.com/Competitions/{slug}/Tournaments/players/{t_id}"
+    return f"https://playtennis.usta.com/Tournaments/overview/{t_id}"
 
 
 def is_fcfs_tournament(tournament: Dict[str, Any]) -> bool:
@@ -1070,6 +1092,7 @@ def generate_html(
     players: List[Dict[str, Any]],
     target_list: Optional[str] = None,
     tracked_players: Optional[Set[str]] = None,
+    source_url: Optional[str] = None,
 ) -> str:
     """Creates a standalone, interactive HTML dashboard with multi-division support."""
     is_fcfs = is_fcfs_tournament(tournament)
@@ -1090,6 +1113,8 @@ def generate_html(
     t_org = tournament.get("organisation", {}).get("name") or "USTA Tournament"
     t_id = tournament.get("id", "")
     t_code = tournament.get("identificationCode") or ""
+    official_url = get_official_tournament_url(tournament, source_url=source_url)
+    official_url_esc = html_lib.escape(official_url, quote=True)
 
     events_raw = tournament.get("events") or []
     event_list = []
@@ -1173,6 +1198,18 @@ def generate_html(
         f'{reg_players_count} <span style="font-size:0.95rem;font-weight:600;color:#7c3aed;">(+{what_if_count} What-If)</span>'
         if has_what_if else str(total_players)
     )
+    title_html = (
+        f'<a href="{official_url_esc}" target="_blank" rel="noopener noreferrer" class="title-link" title="Open official USTA tournament page">{t_name} ↗</a>'
+        if official_url else t_name
+    )
+    official_btn_html = (
+        f'<a href="{official_url_esc}" target="_blank" rel="noopener noreferrer" class="btn-usta-link">🔗 Official USTA Page ↗</a>'
+        if official_url else ""
+    )
+    official_sub_html = (
+        f'<span>•</span> <span>🔗 <a href="{official_url_esc}" target="_blank" rel="noopener noreferrer" class="sub-link">{official_url_esc}</a></span>'
+        if official_url else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1186,8 +1223,15 @@ def generate_html(
         body {{ background: var(--bg); color: var(--text); padding: 24px; }}
         .container {{ max-width: 1250px; margin: 0 auto; }}
         header {{ background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); color: white; padding: 30px; border-radius: 14px; margin-bottom: 20px; }}
+        .header-top {{ display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }}
         h1 {{ font-size: 1.8rem; margin: 8px 0; }}
-        .sub {{ color: #94a3b8; font-size: 0.95rem; display: flex; gap: 14px; flex-wrap: wrap; }}
+        .title-link {{ color: white; text-decoration: none; }}
+        .title-link:hover {{ color: #38bdf8; text-decoration: underline; }}
+        .btn-usta-link {{ display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border-radius: 8px; background: rgba(56, 189, 248, 0.16); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.45); font-size: 0.85rem; font-weight: 600; text-decoration: none; transition: all 0.15s ease; }}
+        .btn-usta-link:hover {{ background: rgba(56, 189, 248, 0.28); color: #ffffff; border-color: #7dd3fc; }}
+        .sub {{ color: #94a3b8; font-size: 0.95rem; display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }}
+        .sub-link {{ color: #7dd3fc; text-decoration: none; word-break: break-all; }}
+        .sub-link:hover {{ color: #bae6fd; text-decoration: underline; }}
         .badge {{ display: inline-flex; padding: 3px 8px; border-radius: 9999px; font-size: 0.75rem; font-weight: 600; text-transform: uppercase; }}
         .badge-court {{ background: rgba(34,197,94,0.2); color: #4ade80; border: 1px solid rgba(34,197,94,0.4); }}
         .badge-fcfs-header {{ background: rgba(250,204,21,0.18); color: #fde047; border: 1px solid rgba(250,204,21,0.45); margin-left: 6px; }}
@@ -1252,13 +1296,17 @@ def generate_html(
 <body>
     <div class="container">
         <header>
-            <span class="badge badge-court">USTA Standings</span>{fcfs_header_badge}{what_if_header_badge}
-            <h1>{t_name}</h1>
+            <div class="header-top">
+                <div><span class="badge badge-court">USTA Standings</span>{fcfs_header_badge}{what_if_header_badge}</div>
+                {official_btn_html}
+            </div>
+            <h1>{title_html}</h1>
             <div class="sub">
                 <span>📍 {t_org}</span>
                 <span>•</span>
                 {f'<span><strong>Tournament ID:</strong> <code>{t_code}</code></span> <span>•</span>' if t_code else ''}
                 <span>UUID: <code>{t_id}</code></span>
+                {official_sub_html}
             </div>
             <div class="banner">
                 <strong>Target List:</strong> <span style="color: #38bdf8;" id="targetLabel">{target_list or "Multi-Division (Auto-detected per division)"}</span>
@@ -1943,10 +1991,18 @@ def main():
     if is_fcfs:
         players = enrich_fcfs_players(t_details, players)
 
+    raw_arg = str(args.tournament or "").strip()
+    user_source_url = raw_arg if raw_arg.lower().startswith(("http://", "https://")) else None
+    if user_source_url:
+        t_details["source_url"] = user_source_url
+    official_url = get_official_tournament_url(t_details, source_url=user_source_url)
+
     reg_count = sum(1 for p in players if not p.get("is_what_if"))
     wi_count = sum(1 for p in players if p.get("is_what_if"))
     count_summary = f"{reg_count} registered + {wi_count} What-If" if wi_count else f"{len(players)}"
     print(f"✅ Loaded '{t_name}' with {count_summary} players.")
+    if official_url:
+        print(f"🔗 Official USTA Page: {official_url}")
     if is_fcfs:
         limits = [
             (ev.get("formatConfiguration") or {}).get("entriesLimit")
@@ -1960,7 +2016,13 @@ def main():
     else:
         print(f"🎯 Target List: Multi-Division ({len(events_raw)} events - each evaluated by division)")
 
-    html_content = generate_html(t_details, players, target_list, tracked_players=tracked_set)
+    html_content = generate_html(
+        t_details,
+        players,
+        target_list,
+        tracked_players=tracked_set,
+        source_url=user_source_url,
+    )
     out_file = args.output or f"usta_rankings_{t_id}.html"
     abs_out = os.path.abspath(out_file)
 
